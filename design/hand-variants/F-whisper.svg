@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512">
+  <title>AuMic — Whisper</title>
+  <desc>方形浅紫底上的拢手剪影、三道声波，以及从左下角伸入的麦克风。</desc>
+  <defs>
+    <clipPath id="square">
+      <rect width="512" height="512"/>
+    </clipPath>
+  </defs>
+
+  <rect width="512" height="512" fill="#EAE2F7"/>
+  <g clip-path="url(#square)">
+    <path id="hand" fill="#C7B4DF" d="
+      M 104,-28 H 233
+      C 247,25 273,63 308,112
+      C 319,128 326,127 329,113
+      C 333,94 345,87 359,92
+      C 382,101 403,137 418,179
+      C 452,272 423,361 357,400
+      C 284,443 210,414 188,339
+      C 173,288 156,232 121,182
+      C 76,117 72,54 104,-28 Z"/>
+
+    <g id="microphone" transform="translate(76 408) rotate(43)">
+      <path fill="#503B70" d="
+        M -82,210 L -71,-148
+        C -70,-193 -42,-224 0,-224
+        C 42,-224 70,-193 71,-148
+        L 82,210 Z"/>
+      <path id="grille" d="M -35,-161 Q 0,-143 35,-161 M -42,-128 Q 0,-106 42,-128"
+        fill="none" stroke="#EAE2F7" stroke-width="12" stroke-linecap="round"/>
+    </g>
+
+    <g id="sound" fill="none" stroke="#A05D86" stroke-linecap="round">
+      <path d="M 345,136 A 69,69 0 0 0 365,168" stroke-width="13"/>
+      <path d="M 299,149 A 116,116 0 0 0 333,202" stroke-width="15"/>
+      <path d="M 254,162 A 163,163 0 0 0 301,236" stroke-width="17"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" overflow="hidden">
+  <title>AuMic — C · 几何回环</title>
+  <defs><clipPath id="square"><rect width="256" height="256"/></clipPath></defs>
+  <rect id="background" width="256" height="256" fill="#ffffff"/>
+  <g clip-path="url(#square)"><g transform="translate(17 6) scale(.9)">
+  <path id="hand" fill="#17151B" transform="translate(-4 0)" d="M 185,41
+    C 206,51 224,65 235,84
+    C 248,108 251,138 240,162
+    C 229,186 208,202 184,207
+    C 162,211 143,207 127,197
+    C 119,192 117,183 122,176
+    C 127,169 136,167 144,172
+    C 175,191 213,173 219,142
+    C 225,112 206,85 177,72
+    C 167,67 164,57 168,49
+    C 172,41 178,38 185,41 Z"/>
+  <g id="mic" transform="translate(62 179) rotate(43)">
+    <path fill="#17151B" fill-rule="evenodd" d="M -32,50 V -33 A 32,32 0 0 1 32,-33 V 38 A 32,32 0 0 1 -32,38 Z
+    M -15,-33 Q 0,-25 15,-33 A 5,5 0 0 1 21,-25 Q 0,-12 -21,-25 A 5,5 0 0 1 -15,-33 Z"/>
+  </g>
+  <g id="sound" transform="translate(-5 0)" fill="none" stroke="#17151B" stroke-width="10" stroke-linecap="round">
+    <path d="M 162,87 Q 165,94 170,97"/>
+    <path d="M 146,101 Q 152,113 162,121"/>
+    <path d="M 128,115 Q 135,132 151,143"/>
+  </g></g>
+  </g>
+</svg>

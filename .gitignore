@@ -1,0 +1,6 @@
+.DS_Store
+.build/
+.local/
+DerivedData/
+AuMic Watch App/LocalConfig.swift
+*.xcuserstate

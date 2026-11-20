@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" overflow="hidden">
+  <title>AuMic — A · 紫色预览</title>
+  <defs><clipPath id="square"><rect width="256" height="256"/></clipPath></defs>
+  <rect id="background" width="256" height="256" fill="#EAE2F7"/>
+  <g clip-path="url(#square)">
+  <g id="hand" fill="#8F73B0" transform="translate(-8 0)">
+    <path d="M 185,-16 H 225
+      C 222,16 230,34 243,58
+      C 262,94 259,138 237,166
+      C 218,191 188,206 156,205
+      C 144,205 136,198 137,189
+      C 138,181 145,176 155,177
+      C 182,179 202,166 214,146
+      C 229,120 220,89 202,72
+      C 197,67 192,70 193,76
+      L 197,92
+      C 199,100 194,107 187,108
+      C 179,109 173,105 171,97
+      L 161,61
+      C 154,36 166,2 185,-16 Z"/>
+  </g>
+  <g id="sound" transform="translate(-21 -11)" fill="none" stroke="#A05D86" stroke-linecap="round" stroke-width="9">
+    <path d="M 158,75 Q 160,83 166,89"/>
+    <path d="M 137,84 Q 141,100 153,111"/>
+    <path d="M 113,93 Q 119,116 136,132"/>
+  </g>
+  <g id="mic" transform="translate(31 217) rotate(46)">
+    <path fill="#503B70" fill-rule="evenodd" d="M -35,99 V -68 A 35,35 0 0 1 35,-68 V 99 Z
+      M -16,-68 Q 0,-59 16,-68 A 5,5 0 0 1 21,-59 Q 0,-46 -21,-59 A 5,5 0 0 1 -16,-68 Z
+      M -17,-46 Q 0,-37 17,-46 A 5,5 0 0 1 22,-37 Q 0,-24 -22,-37 A 5,5 0 0 1 -17,-46 Z"/>
+    </g>
+  </g>
+</svg>

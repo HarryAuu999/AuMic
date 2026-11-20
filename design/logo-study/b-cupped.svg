@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" overflow="hidden">
+  <title>AuMic — B · 掌心收音</title>
+  <defs><clipPath id="square"><rect width="256" height="256"/></clipPath></defs>
+  <rect id="background" width="256" height="256" fill="#ffffff"/>
+  <g clip-path="url(#square)">
+  <defs>
+    <clipPath id="palm-clip"><use href="#palm"/></clipPath>
+  </defs>
+  <path id="palm" fill="#17151B" d="M 172,281
+    C 170,252 154,231 128,212
+    C 114,202 99,190 91,177
+    C 86,168 88,159 95,155
+    C 102,151 110,155 116,161
+    L 131,174
+    C 137,180 141,173 136,168
+    L 83,117
+    C 75,109 75,99 82,93
+    C 89,87 98,89 105,96
+    L 137,125
+    L 91,69
+    C 84,61 85,51 92,46
+    C 100,39 109,42 116,50
+    L 164,108
+    L 130,48
+    C 124,39 127,30 135,26
+    C 143,21 151,25 157,34
+    L 196,98
+    L 177,54
+    C 173,45 177,37 185,34
+    C 193,31 200,36 205,45
+    L 221,78
+    C 249,133 247,168 229,206
+    C 215,237 215,256 226,281 Z"/>
+  <g clip-path="url(#palm-clip)" id="negative-space">
+    <rect x="-15" y="-41" width="30" height="77" rx="15" fill="#FFFFFF" transform="translate(168 191) rotate(43)"/>
+    <path d="M 156,178 Q 164,192 178,193" fill="none" stroke="#17151B" stroke-width="6" stroke-linecap="round"/>
+    <g transform="translate(0 -9)" fill="none" stroke="#FFFFFF" stroke-linecap="round" stroke-width="7">
+      <path d="M 206,115 Q 207,119 211,122"/>
+      <path d="M 193,123 Q 196,132 203,138"/>
+      <path d="M 179,131 Q 182,144 192,153"/>
+    </g>
+  </g>
+  </g>
+</svg>

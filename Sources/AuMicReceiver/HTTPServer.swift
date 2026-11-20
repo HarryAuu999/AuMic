@@ -1,0 +1,194 @@
+import Foundation
+import Network
+import AuMicCore
+
+/// Listener, connection parsers and store are confined to this queue.
+final class HTTPServer: @unchecked Sendable {
+    // Sendability is limited to this queue-owned Network.framework adapter; audio code uses actors/value copies.
+    private let queue = DispatchQueue(label: "AuMic.receiver")
+    private var listener: NWListener?
+    private var timer: DispatchSourceTimer?
+    private var connections: [UUID: NWConnection] = [:]
+    private var shortcut = "⇧⌘D"
+    private lazy var link = DictationLink { [unowned self] in try DictationShortcut.postToggle(option: self.shortcut) }
+    private let mode: InputMode
+    private let managed: Bool
+    private var startedSessions = Set<String>()
+    private var prepared = false
+    private var listening = false
+    private var feedback = ""
+    private let modeUpdate: @Sendable (String, Bool, Bool) -> Void
+    private let store: SessionStore
+    private let live: LiveOutputs?
+    private let playbackFile: URL
+    private let token: String
+    private let host: String
+    private let port: UInt16
+    private let update: @Sendable (String, [SessionSnapshot], [PlaybackSnapshot]) -> Void
+    init(host: String, port: UInt16, token: String, directory: URL, outputUID: String? = nil, managed: Bool = false, modeUpdate: @escaping @Sendable (String, Bool, Bool) -> Void = { _,_,_ in }, update: @escaping @Sendable (String, [SessionSnapshot], [PlaybackSnapshot]) -> Void) throws {
+        self.managed = managed
+        self.modeUpdate = modeUpdate
+        mode = InputMode(journal: directory.deletingLastPathComponent().appendingPathComponent("input-recovery.json"), target: InputDevices.inputUID, current: InputDevices.current, select: InputDevices.select)
+        self.host = host; self.port = port; self.token = token; self.update = update
+        let outputs = outputUID.map { LiveOutputs(deviceUID: $0) }
+        live = outputs; playbackFile = directory.deletingLastPathComponent().appendingPathComponent("playback-status.json")
+        store = try SessionStore(directory: directory, consumerFactory: outputs.map { outputs in { try outputs.create(id: $0) } })
+    }
+    private var busy: Bool {
+        store.snapshots.contains { $0.state == "receiving" } ||
+        (live?.snapshots.contains { !["drained", "failed"].contains($0.state) } ?? false)
+    }
+    func prepare(option: String) {
+        queue.async { [self] in
+            do {
+                guard listening, live?.deviceUID == InputDevices.sendUID else { throw ProtocolFailure(503, "请检查监听地址及实时输出配置") }
+                guard DictationShortcut.trusted else { throw ProtocolFailure(403, "先点授权按钮，在系统设置中允许辅助功能") }
+                guard !busy else { throw ProtocolFailure(409, "请先停止录音并等待尾音") }
+                _ = try InputDevices.resolve(InputDevices.sendUID)
+                if prepared {
+                    guard try InputDevices.current() == InputDevices.inputUID else { throw ProtocolFailure(409, "输入已改选，请退出模式") }
+                } else { try mode.prepare() }
+                prepared = true
+                shortcut = option
+                try link.arm()
+                feedback = ""
+            } catch { feedback = error.localizedDescription }
+            publish(nil)
+        }
+    }
+    func exitMode() {
+        queue.async { [self] in
+            guard !busy else { feedback = "请先停止录音并等待尾音"; publish(nil); return }
+            do {
+                try mode.restore()
+                prepared = false
+                link = DictationLink { [unowned self] in try DictationShortcut.postToggle(option: self.shortcut) }
+                feedback = "已退出 Watch 麦克风模式"
+            } catch { feedback = error.localizedDescription }
+            publish(nil)
+        }
+    }
+    func start() {
+        queue.async { [self] in
+            do {
+                let parameters = NWParameters.tcp
+                parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
+                let listener = try NWListener(using: parameters)
+                self.listener = listener
+                listener.stateUpdateHandler = { [weak self] state in
+                    guard let self else { return }
+                    if case .ready = state { self.listening = true } else { self.listening = false }
+                    switch state {
+                    case .ready: self.publish("正在监听 \(self.host):\(self.port) · HTTP测试版")
+                    case .failed(let error): self.publish("监听失败：\(error.localizedDescription)")
+                    default: break
+                    }
+                }
+                listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+                listener.start(queue: queue)
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+                timer.setEventHandler { [weak self] in self?.store.expire(); self?.publish(nil) }
+                self.timer = timer; timer.resume()
+            } catch { publish("服务失败：\(error.localizedDescription)") }
+        }
+    }
+    func stop() {
+        queue.async { [self] in
+            timer?.cancel(); timer = nil; listener?.cancel(); listener = nil
+            connections.values.forEach { $0.cancel() }; connections.removeAll()
+            store.expire(all: true); publish("服务已停止")
+        }
+    }
+    private func publish(_ message: String?) {
+        let playback = live?.snapshots ?? []
+        for item in playback where item.state == "failed" { store.fail(id: item.sessionID, reason: item.error ?? "实时输出失败"); link.failed(id: item.sessionID) }
+        if let data = try? JSONEncoder().encode(playback) { try? data.write(to: playbackFile, options: .atomic) }
+        for item in store.snapshots where item.state == "failed" { link.failed(id: item.sessionID) }
+        for item in playback where item.state == "drained" { link.drained(id: item.sessionID) }
+        let control = ["state": link.state.rawValue, "sessionID": link.sessionID ?? "", "detail": link.detail]
+        if let data = try? JSONEncoder().encode(control) { try? data.write(to: playbackFile.deletingLastPathComponent().appendingPathComponent("dictation-link-status.json"), options: .atomic) }
+        if managed {
+            let uid = (try? InputDevices.current()) ?? "未知"
+            let state = prepared ? link.detail : mode.pending ? "有待恢复的输入，请确认听写关闭并退出模式" : "尚未启用"
+            modeUpdate([feedback, listening ? "接收端在线" : "接收端离线", "输入 " + uid, state].filter { !$0.isEmpty }.joined(separator: " · "), prepared, mode.pending)
+        }
+        update(link.state == .disabled ? (message ?? "") : "\(message ?? "") · \(link.detail)", store.snapshots, playback)
+    }
+    private func accept(_ connection: NWConnection) {
+        guard connections.count < 16 else { connection.cancel(); return }
+        let id = UUID(); connections[id] = connection
+        connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, let connection = self.connections.removeValue(forKey: id) else { return }
+            connection.cancel()
+        }
+        receive(connection, id: id, parser: HTTPRequestParser())
+    }
+    private func receive(_ connection: NWConnection, id: UUID, parser: HTTPRequestParser) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, complete, error in
+            guard let self, self.connections[id] != nil else { return }
+            var parser = parser
+            do {
+                if let data, let request = try parser.append(data) {
+                    let response = try self.route(request)
+                    self.respond(connection, id: id, status: 200, body: response); return
+                }
+                if complete || error != nil { self.connections.removeValue(forKey: id); connection.cancel(); return }
+                self.receive(connection, id: id, parser: parser)
+            } catch let failure as ProtocolFailure {
+                self.respond(connection, id: id, status: failure.status, body: self.jsonError(failure.message))
+            } catch {
+                self.store.expire(all: true)
+                self.respond(connection, id: id, status: 500, body: self.jsonError("接收或磁盘操作失败"))
+                self.publish("接收失败：\(error.localizedDescription)")
+            }
+        }
+    }
+    private func route(_ r: HTTPRequest) throws -> Data {
+        let encoder = JSONEncoder()
+        if r.method == "GET", r.path == "/health" {
+            publish("收到健康检查 · \(Date().formatted(date: .omitted, time: .standard))")
+            return try encoder.encode(Health(available: true))
+        }
+        guard r.headers["authorization"] == "Bearer \(token)" else { throw ProtocolFailure(401, "认证失败，请重新准备Watch配置") }
+        guard r.method == "POST" else { throw ProtocolFailure(405, "需要POST") }
+        let parts = r.path.split(separator: "/").map(String.init)
+        let decoder = JSONDecoder()
+        if parts == ["v1", "sessions"] {
+            guard let key = r.headers["idempotency-key"], let spec = try? decoder.decode(AudioSpec.self, from: r.body) else { throw ProtocolFailure(400, "会话参数无效") }
+            guard !managed || (prepared && link.state != .disabled) else { throw ProtocolFailure(409, "请先在Mac启用Watch麦克风") }
+            let result = try store.create(key: key, spec: spec)
+            if startedSessions.contains(result.sessionID) {
+                if let snapshot = store.snapshots.first(where: { $0.sessionID == result.sessionID }), snapshot.state == "failed" {
+                    throw ProtocolFailure(409, snapshot.error ?? "会话已失败")
+                }
+                return try encoder.encode(result)
+            }
+            startedSessions.insert(result.sessionID)
+            do { try link.start(id: result.sessionID) }
+            catch { store.fail(id: result.sessionID, reason: error.localizedDescription); publish(nil); throw error }
+            publish("会话已创建，等待音频")
+            return try encoder.encode(result)
+        }
+        guard parts.count >= 4, parts[0] == "v1", parts[1] == "sessions", UUID(uuidString: parts[2]) != nil else { throw ProtocolFailure(404, "路径不存在") }
+        if parts.count == 5, parts[3] == "chunks", let sequence = Int(parts[4]),
+           let start = Int(r.headers["x-start-frame"] ?? ""), let frames = Int(r.headers["x-frame-count"] ?? "") {
+            let result = try store.append(id: parts[2], sequence: sequence, start: start, frames: frames, body: r.body, queueFrames: Int(r.headers["x-queue-frames"] ?? "0") ?? -1)
+            publish("正在接收音频")
+            return try encoder.encode(result)
+        }
+        if parts.count == 4, parts[3] == "stop", let stop = try? decoder.decode(StopRequest.self, from: r.body) {
+            let result = try store.stop(id: parts[2], request: stop); link.uploaded(id: parts[2]); publish("接收完成，WAV已保存")
+            return try encoder.encode(result)
+        }
+        throw ProtocolFailure(400, "请求参数无效")
+    }
+    private func jsonError(_ message: String) -> Data { (try? JSONSerialization.data(withJSONObject: ["error": message])) ?? Data() }
+    private func respond(_ connection: NWConnection, id: UUID, status: Int, body: Data) {
+        let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+        connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { [weak self] _ in
+            self?.connections.removeValue(forKey: id); connection.cancel()
+        })
+    }
+}

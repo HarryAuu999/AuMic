@@ -1,0 +1,138 @@
+import Foundation
+import Testing
+@testable import AuMicCore
+
+private func temp() throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("AuMic-tests-\(UUID())")
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true); return url
+}
+private func request(_ body: Data = Data()) -> Data {
+    Data("POST /v1/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body
+}
+@Test func tcpEveryBoundary() throws {
+    let body = Data((0..<200).map(UInt8.init)), raw = request(Data((0..<200).map(UInt8.init)))
+    for boundary in 1..<raw.count {
+        var parser = HTTPRequestParser()
+        #expect(try parser.append(Data(raw.prefix(boundary))) == nil)
+        let result = try parser.append(Data(raw.suffix(raw.count - boundary)))
+        let parsed = try #require(result)
+        #expect(parsed.body == body); #expect(parsed.path == "/v1/sessions")
+    }
+    var parser = HTTPRequestParser(); var parsed: HTTPRequest?
+    for byte in raw { parsed = try parser.append(Data([byte])) }
+    #expect(parsed?.body == body)
+}
+@Test func malformedHTTP() throws {
+    for raw in ["POST / HTTP/1.1\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 90000\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"] {
+        var parser = HTTPRequestParser()
+        #expect(throws: ProtocolFailure.self) { try parser.append(Data(raw.utf8)) }
+    }
+    var parser = HTTPRequestParser()
+    #expect(throws: ProtocolFailure.self) { try parser.append(Data(repeating: 65, count: 8193)) }
+}
+@Test func immediateStopTail() throws {
+    var chunker = PCMChunker()
+    let pcm = Data(repeating: 4, count: 19200 * 2) // 1.2s, not aligned to 500ms
+    var chunks: [PCMChunk] = []
+    for offset in stride(from: 0, to: pcm.count, by: 614) { chunks += try chunker.append(pcm.subdata(in: offset..<min(offset + 614, pcm.count))) }
+    chunks += try chunker.append(Data(), final: true)
+    #expect(chunks.map(\.frames) == [8000, 8000, 3200])
+    #expect(chunks.map(\.startFrame) == [0, 8000, 16000])
+    #expect(chunks.reduce(Data()) { $0 + $1.data } == pcm)
+    #expect(chunker.totalFrames == 19200); #expect(chunker.finalSequence == 2)
+}
+@Test func queueIncludesInFlight() throws {
+    var q = QueueBudget()
+    for _ in 0..<6 { try q.reserve(8000) }
+    #expect(q.frames == 48000)
+    #expect(throws: ProtocolFailure.self) { try q.reserve(1) }
+    q.release(8000); try q.reserve(3200)
+    #expect(q.frames == 43200); #expect(q.highWater == 48000)
+}
+@Test func idempotencyMissingAndWAV() throws {
+    let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try SessionStore(directory: dir), key = UUID().uuidString
+    let id = try store.create(key: key, spec: AudioSpec()).sessionID
+    #expect(try store.create(key: key, spec: AudioSpec()).sessionID == id)
+    #expect(throws: ProtocolFailure.self) { try store.create(key: UUID().uuidString, spec: AudioSpec()) }
+    let data = Data(repeating: 42, count: 16000)
+    #expect(throws: ProtocolFailure.self) { try store.append(id: id, sequence: 1, start: 8000, frames: 8000, body: data) }
+    let first = try store.append(id: id, sequence: 0, start: 0, frames: 8000, body: data)
+    #expect(try store.append(id: id, sequence: 0, start: 0, frames: 8000, body: data).totalFrames == first.totalFrames)
+    #expect(throws: ProtocolFailure.self) { try store.append(id: id, sequence: 0, start: 0, frames: 8000, body: Data(repeating: 1, count: 16000)) }
+    #expect(throws: ProtocolFailure.self) { try store.stop(id: id, request: StopRequest(finalSequence: 1, totalFrames: 16000)) }
+    #expect(throws: ProtocolFailure.self) { try store.append(id: id, sequence: 1, start: 8000, frames: 8000, body: Data([1])) }
+    let tail = Data(repeating: 12, count: 6400)
+    _ = try store.append(id: id, sequence: 1, start: 8000, frames: 3200, body: tail)
+    let stop = StopRequest(finalSequence: 1, totalFrames: 11200)
+    #expect(try store.stop(id: id, request: stop).complete)
+    #expect(try store.stop(id: id, request: stop).complete)
+    #expect(throws: ProtocolFailure.self) { try store.append(id: id, sequence: 2, start: 11200, frames: 3200, body: tail) }
+    #expect(throws: ProtocolFailure.self) { try store.stop(id: id, request: StopRequest(finalSequence: 0, totalFrames: 8000)) }
+    let wav = try Data(contentsOf: URL(fileURLWithPath: store.snapshots[0].file))
+    #expect(wav.count == 44 + 22400); #expect(wav.dropFirst(44) == data + tail)
+    #expect(wav.prefix(4) == Data("RIFF".utf8)); #expect(wav.subdata(in: 24..<28) == Data([128, 62, 0, 0]))
+}
+@Test func abandonedAndRestart() throws {
+    let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try SessionStore(directory: dir)
+    let id = try store.create(key: UUID().uuidString, spec: AudioSpec()).sessionID
+    _ = try store.append(id: id, sequence: 0, start: 0, frames: 2, body: Data([1, 0, 2, 0]))
+    store.expire(now: Date().addingTimeInterval(11))
+    #expect(store.snapshots[0].state == "failed")
+    #expect(throws: ProtocolFailure.self) { try store.stop(id: id, request: StopRequest(finalSequence: 0, totalFrames: 2)) }
+    let id2 = try store.create(key: UUID().uuidString, spec: AudioSpec()).sessionID
+    _ = try SessionStore(directory: dir)
+    let metadata = try JSONDecoder().decode(SessionSnapshot.self, from: Data(contentsOf: dir.appendingPathComponent("\(id2).json")))
+    #expect(metadata.state == "failed"); #expect(metadata.error?.contains("退出") == true)
+}
+@Test(arguments: [16000.0, 44100.0, 48000.0]) func convertedSignalAndDrain(rate: Double) async throws {
+    let converter = PCMConverter()
+    var pcm = Data()
+    let inputCount = Int(rate * 1.2)
+    for offset in stride(from: 0, to: inputCount, by: 1024) {
+        let signal = (offset..<min(offset + 1024, inputCount)).map { Float(0.3 * sin(2 * .pi * 440 * Double($0) / rate)) }
+        pcm.append(try await converter.convert(AudioPacket(channels: [signal], sampleRate: rate)))
+    }
+    let before = pcm.count; pcm.append(try await converter.drain())
+    #expect(pcm.count >= before)
+    // Resampler priming may add a small pad, but must not truncate or alter speed.
+    #expect(abs(pcm.count / 2 - 19200) <= 32)
+    let samples: [Int16] = stride(from: 0, to: pcm.count, by: 2).map { Int16(bitPattern: UInt16(pcm[$0]) | UInt16(pcm[$0 + 1]) << 8) }
+    let center = samples.dropFirst(100).dropLast(100)
+    let crossings = zip(center, center.dropFirst()).filter { $0 < 0 && $1 >= 0 }.count
+    let hz = Double(crossings) * 16000 / Double(center.count)
+    #expect(abs(hz - 440) < 3)
+    #expect(center.map { abs(Int($0)) }.max()! > 9000)
+    #expect(samples.suffix(100).contains { abs(Int($0)) > 1000 })
+}
+@Test func changedInputFormatFails() async throws {
+    let converter = PCMConverter()
+    _ = try await converter.convert(AudioPacket(channels: [[Float](repeating: 0.1, count: 1024)], sampleRate: 48000))
+    await #expect(throws: ProtocolFailure.self) { try await converter.convert(AudioPacket(channels: [[Float](repeating: 0.1, count: 1024)], sampleRate: 44100)) }
+}
+
+@Test(arguments: [16000.0, 44100.0, 48000.0]) func onsetAndFinalBurstSurviveConversion(rate: Double) async throws {
+    let converter = PCMConverter()
+    let inputCount = Int(rate * 1.2)
+    var pcm = Data()
+    // Distinct voiced bursts at both boundaries, with silence between them.
+    for offset in stride(from: 0, to: inputCount, by: Int(rate * 0.1)) {
+        let signal = (offset..<min(offset + Int(rate * 0.1), inputCount)).map { index -> Float in
+            let t = Double(index) / rate
+            if t < 0.1 { return Float(0.25 * cos(2 * .pi * 440 * t)) }
+            if t >= 1.1 { return Float(0.25 * cos(2 * .pi * 880 * t)) }
+            return 0
+        }
+        pcm.append(try await converter.convert(AudioPacket(channels: [signal], sampleRate: rate)))
+    }
+    pcm.append(try await converter.drain())
+    let samples: [Double] = stride(from: 0, to: pcm.count, by: 2).map {
+        Double(Int16(bitPattern: UInt16(pcm[$0]) | UInt16(pcm[$0 + 1]) << 8)) / 32768
+    }
+    func rms(_ values: ArraySlice<Double>) -> Double { sqrt(values.reduce(0) { $0 + $1 * $1 } / Double(values.count)) }
+    #expect(abs(samples.count - 19200) <= 32)
+    #expect(rms(samples[0..<800]) > 0.12) // the first 50ms remains audible
+    #expect(rms(samples[18400..<19200]) > 0.12) // final 50ms survives draining
+    #expect(rms(samples[8000..<8800]) < 0.0001)
+}
