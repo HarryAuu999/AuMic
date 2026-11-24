@@ -6,6 +6,7 @@ let package = Package(
     targets: [
         .target(name: "AuMicCore"),
         .executableTarget(name: "AuMicReceiver", dependencies: ["AuMicCore"]),
+        .testTarget(name: "AuMicReceiverTests", dependencies: ["AuMicReceiver", "AuMicCore"]),
         .testTarget(name: "AuMicCoreTests", dependencies: ["AuMicCore"])
     ]
 )

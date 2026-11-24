@@ -10,11 +10,18 @@ final class HTTPServer: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var connections: [UUID: NWConnection] = [:]
     private var shortcut = "⇧⌘D"
-    private lazy var link = DictationLink { [unowned self] in try DictationShortcut.postToggle(option: self.shortcut) }
+    private var bringForward = false
+    private lazy var link = makeLink()
+    private func makeLink() -> DictationLink {
+        DictationLink(beforeStart: { [unowned self] in
+            if self.bringForward { try DictationShortcut.activateExistingTarget() }
+        }, toggle: { [unowned self] in try DictationShortcut.postToggle(option: self.shortcut) })
+    }
     private let mode: InputMode
     private let managed: Bool
     private var startedSessions = Set<String>()
     private var prepared = false
+    private var audioOnly = false
     private var listening = false
     private var feedback = ""
     private let modeUpdate: @Sendable (String, Bool, Bool) -> Void
@@ -38,19 +45,21 @@ final class HTTPServer: @unchecked Sendable {
         store.snapshots.contains { $0.state == "receiving" } ||
         (live?.snapshots.contains { !["drained", "failed"].contains($0.state) } ?? false)
     }
-    func prepare(option: String) {
+    func prepare(option: String, linkDictation: Bool, bringForward: Bool) {
         queue.async { [self] in
             do {
                 guard listening, live?.deviceUID == InputDevices.sendUID else { throw ProtocolFailure(503, "请检查监听地址及实时输出配置") }
-                guard DictationShortcut.trusted else { throw ProtocolFailure(403, "先点授权按钮，在系统设置中允许辅助功能") }
+                guard !linkDictation || DictationShortcut.trusted else { throw ProtocolFailure(403, "先点授权按钮，在系统设置中允许辅助功能") }
                 guard !busy else { throw ProtocolFailure(409, "请先停止录音并等待尾音") }
                 _ = try InputDevices.resolve(InputDevices.sendUID)
                 if prepared {
                     guard try InputDevices.current() == InputDevices.inputUID else { throw ProtocolFailure(409, "输入已改选，请退出模式") }
                 } else { try mode.prepare() }
                 prepared = true
+                self.bringForward = bringForward && linkDictation
                 shortcut = option
-                try link.arm()
+                audioOnly = !linkDictation
+                if linkDictation { try link.arm() }
                 feedback = ""
             } catch { feedback = error.localizedDescription }
             publish(nil)
@@ -62,7 +71,8 @@ final class HTTPServer: @unchecked Sendable {
             do {
                 try mode.restore()
                 prepared = false
-                link = DictationLink { [unowned self] in try DictationShortcut.postToggle(option: self.shortcut) }
+                audioOnly = false
+                link = makeLink()
                 feedback = "已退出 Watch 麦克风模式"
             } catch { feedback = error.localizedDescription }
             publish(nil)
@@ -100,6 +110,11 @@ final class HTTPServer: @unchecked Sendable {
             store.expire(all: true); publish("服务已停止")
         }
     }
+    // The upper label owns mode feedback; the lower label retains receiver events only.
+    static func receiverEvent(_ message: String?, managed: Bool, link: DictationLink) -> String {
+        if managed || link.state == .disabled { return message ?? "" }
+        return [message, link.detail].compactMap { $0 }.joined(separator: " · ")
+    }
     private func publish(_ message: String?) {
         let playback = live?.snapshots ?? []
         for item in playback where item.state == "failed" { store.fail(id: item.sessionID, reason: item.error ?? "实时输出失败"); link.failed(id: item.sessionID) }
@@ -113,7 +128,7 @@ final class HTTPServer: @unchecked Sendable {
             let state = prepared ? link.detail : mode.pending ? "有待恢复的输入，请确认听写关闭并退出模式" : "尚未启用"
             modeUpdate([feedback, listening ? "接收端在线" : "接收端离线", "输入 " + uid, state].filter { !$0.isEmpty }.joined(separator: " · "), prepared, mode.pending)
         }
-        update(link.state == .disabled ? (message ?? "") : "\(message ?? "") · \(link.detail)", store.snapshots, playback)
+        update(Self.receiverEvent(message, managed: managed, link: link), store.snapshots, playback)
     }
     private func accept(_ connection: NWConnection) {
         guard connections.count < 16 else { connection.cancel(); return }
@@ -157,7 +172,7 @@ final class HTTPServer: @unchecked Sendable {
         let decoder = JSONDecoder()
         if parts == ["v1", "sessions"] {
             guard let key = r.headers["idempotency-key"], let spec = try? decoder.decode(AudioSpec.self, from: r.body) else { throw ProtocolFailure(400, "会话参数无效") }
-            guard !managed || (prepared && link.state != .disabled) else { throw ProtocolFailure(409, "请先在Mac启用Watch麦克风") }
+            guard !managed || (prepared && (audioOnly || link.state != .disabled)) else { throw ProtocolFailure(409, "请先在Mac启用Watch麦克风") }
             let result = try store.create(key: key, spec: spec)
             if startedSessions.contains(result.sessionID) {
                 if let snapshot = store.snapshots.first(where: { $0.sessionID == result.sessionID }), snapshot.state == "failed" {
