@@ -51,7 +51,6 @@ struct ContentView: View {
                     if let ms = recorder.firstAckMS {
                         Text(String(format: "首确认%.0fms · 峰值排队%.1fs", ms, recorder.queueHighWater)).font(.caption2)
                     }
-                    Text("需与 Mac 局域网互通。换 Wi-Fi 后可点“测试连接”。不支持公网连接。").font(.caption2)
                     Text("HTTP未加密 · 仅测试句").font(.caption2).foregroundStyle(.secondary)
                 }.padding(.horizontal, 6)
             }
