@@ -1,29 +1,21 @@
 #!/usr/bin/env python3
 """Generate local-only development settings. Never prints credentials."""
-import ipaddress, json, os, pathlib, plistlib, secrets, subprocess
+import re, json, os, pathlib, plistlib, secrets, subprocess
 root = pathlib.Path(__file__).resolve().parents[1]
 local = root / '.local'
 local.mkdir(exist_ok=True, mode=0o700)
 os.chmod(local, 0o700)
-# VPNs can own the default route. Only choose a physical LAN interface.
-route = subprocess.run(['/sbin/route', '-n', 'get', 'default'], capture_output=True, text=True).stdout
-preferred = next((line.split(':', 1)[1].strip() for line in route.splitlines() if 'interface:' in line), 'en0')
-interfaces = subprocess.run(['/sbin/ifconfig', '-l'], capture_output=True, text=True).stdout.split()
-candidates = ([preferred] if preferred.startswith('en') else []) + ['en0'] + [x for x in interfaces if x.startswith('en')]
-host = ''
-for interface in dict.fromkeys(candidates):
-    address = subprocess.run(['/usr/sbin/ipconfig', 'getifaddr', interface], capture_output=True, text=True).stdout.strip()
-    if address and not ipaddress.ip_address(address).is_link_local:
-        host = address
-        break
-if not host:
-    raise SystemExit('未发现局域网IPv4地址，请连接可信Wi-Fi后重试。')
+# The Watch resolves this name again after DHCP changes the Mac's Wi-Fi address.
+label = subprocess.check_output(['/usr/sbin/scutil', '--get', 'LocalHostName'], text=True).strip().lower()
+if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label):
+    raise SystemExit('无法读取有效的 Mac 局域网名称')
+host = label + '.local'
 config_path = local / 'config.json'
 previous = json.loads(config_path.read_text()) if config_path.exists() else {}
 config = dict(host=host, port=18765, token=previous.get('token') or secrets.token_hex(32))
 config_path.write_text(json.dumps(config, indent=2) + '\n')
 os.chmod(config_path, 0o600)
-# The development-only ATS exception is scoped to the selected LAN IP.
+# The development-only ATS exception is scoped to the selected local hostname.
 # URLSession still decides whether Watch uses Wi-Fi or its paired phone's proxy.
 watch = root / 'AuMic Watch App' / 'LocalConfig.swift'
 watch.write_text('// Generated local settings. Do not commit.\nimport Foundation\nenum LocalConfig {\n    static let address = ' + json.dumps(f'http://{host}:18765') + '\n    static let token = ' + json.dumps(config['token']) + '\n}\n')
