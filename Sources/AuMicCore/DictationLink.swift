@@ -6,11 +6,15 @@ public final class DictationLink {
     public private(set) var state: State = .disabled
     public private(set) var sessionID: String?
     public private(set) var detail = "联动未启用"
+    private let beforeStart: () throws -> Void
     private let toggle: () throws -> Void
-    public init(toggle: @escaping () throws -> Void) { self.toggle = toggle }
+    public init(beforeStart: @escaping () throws -> Void = {}, toggle: @escaping () throws -> Void) {
+        self.beforeStart = beforeStart
+        self.toggle = toggle
+    }
     public func arm() throws {
         guard state != .requested && state != .draining else { throw ProtocolFailure(409, "请先停止手表并等待尾音") }
-        state = .armed; sessionID = nil; detail = "已启用一次实验；请回到Codex输入框，确认听写未开始"
+        state = .armed; sessionID = nil; detail = "已启用一次实验；等待手表开始"
     }
     public func start(id: String) throws {
         if state == .disabled { return }
@@ -22,7 +26,7 @@ public final class DictationLink {
         sessionID = id
         // Set uncertainty BEFORE invoking a side effect; never retry an ambiguous toggle.
         state = .uncertain
-        do { try toggle(); state = .requested; detail = "开始快捷键已发送；Codex是否就绪需看屏幕确认" }
+        do { try beforeStart(); try toggle(); state = .requested; detail = "开始快捷键已发送；Codex是否就绪需看屏幕确认" }
         catch { detail = "开始失败或结果不确定：\(error.localizedDescription)；请人工确认并复位"; throw error }
     }
     public func uploaded(id: String) {
