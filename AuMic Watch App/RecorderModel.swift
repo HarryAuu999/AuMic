@@ -10,10 +10,11 @@ import AuMicCore
 @MainActor final class RecorderModel: ObservableObject {
     typealias State = RecordingLifecycle.Phase
     @Published private(set) var state: State = .idle
-    @Published var message = "先测试连接，再做10秒收音检查"
+    @Published var message = "通过 Wi-Fi 连接 Mac"
     @Published var level: Float = 0
     @Published var seconds: Double = 0
     @Published var received = 0
+    @Published private(set) var bleReceivedFrames: Int?
     @Published var queuedSeconds: Double = 0
     @Published var rtt: Double = 0
     @Published var firstAckMS: Double?
@@ -29,6 +30,7 @@ import AuMicCore
     private var continuation: AsyncThrowingStream<AVReadOnlyAudioPCMBuffer, Error>.Continuation?
     private var worker: Task<Void, Never>?
     private var transport: WatchTransport?
+    private var bluetooth: BLEAudioSender?
     private var observers: [NSObjectProtocol] = []
     private var lifecycle = RecordingLifecycle()
     private var watchdog: Task<Void, Never>?
@@ -91,6 +93,7 @@ import AuMicCore
     }
     func probe() {
         guard !busy else { return }
+        bleReceivedFrames = nil
         probeBusy = true; message = "测试连接中…"
         Task {
             var client: WatchTransport?
@@ -101,20 +104,48 @@ import AuMicCore
             await client?.cancel(); probeBusy = false
         }
     }
-    func start() {
+    func resetTransportStatus() {
+        guard !busy else { return }
+        lifecycle.cancel()
+        state = lifecycle.phase
+        resetCaptureMetrics()
+        message = "通过 Wi-Fi 连接 Mac"
+    }
+
+    private func resetCaptureMetrics() {
+        bleReceivedFrames = nil
+        seconds = 0; received = 0; level = 0; queuedSeconds = 0; rtt = 0; peakDB = -120
+        firstAckMS = nil; queueHighWater = 0
+        readyToSpeak = false
+    }
+
+    func start(bluetoothTest: Bool = false) {
         guard !busy, let run = lifecycle.begin() else { return }
         state = lifecycle.phase
+        resetCaptureMetrics()
         loggedFirstPCM = false
-        seconds = 0; received = 0; level = 0; queuedSeconds = 0; rtt = 0; peakDB = -120
-        readyToSpeak = false; message = "正在连接，请稍候再讲话"
-        trace("start_pressed", run: run)
-        firstAckMS = nil; queueHighWater = 0; startRequested = Date()
-        let onlyLocal = localOnly; let milliseconds = batchMS
+        bleReceivedFrames = bluetoothTest ? 0 : nil
+        message = "正在连接，请稍候再讲话"
+        trace("start_pressed", run: run, details: ["transport": bluetoothTest ? "ble" : localOnly ? "local" : "wifi"])
+        startRequested = Date()
+        let onlyLocal = localOnly && !bluetoothTest
+        let milliseconds = batchMS
         worker = Task { [self] in
             do {
                 let granted = await AVAudioApplication.requestRecordPermission()
                 guard lifecycle.isCurrent(run) else { return }
                 guard granted else { throw ProtocolFailure(403, "未允许麦克风权限，请在手表设置中允许AuMic使用麦克风") }
+                let ble: BLEAudioSender?
+                if bluetoothTest {
+                    let sender = BLEAudioSender()
+                    bluetooth = sender
+                    ble = sender
+                    message = "正在查找 Mac 蓝牙接收端…"
+                    try await sender.connect()
+                    guard lifecycle.isCurrent(run) else { return }
+                } else {
+                    ble = nil
+                }
                 let audio = AVAudioSession.sharedInstance()
                 // Speech capture uses normal system processing; measurement intentionally reduces dynamics processing.
                 try audio.setCategory(.record, mode: .default, options: [])
@@ -125,7 +156,7 @@ import AuMicCore
                 }
                 guard activated else { throw ProtocolFailure(500, "音频会话未激活") }
                 let client: WatchTransport?
-                if onlyLocal { client = nil } else {
+                if onlyLocal || bluetoothTest { client = nil } else {
                     let new = try makeTransport(run: run); transport = new; client = new
                     _ = try await new.health()
                     guard lifecycle.isCurrent(run) else { await new.cancel(); return }
@@ -161,7 +192,8 @@ import AuMicCore
                     // has accumulated 200ms, rather than immediately after engine.start().
                     if !readyToSpeak, seconds >= 0.2, state == .recording {
                         readyToSpeak = true
-                        message = onlyLocal ? "可以讲话 · 满10秒自动结束" : "可以讲话 · 正在传送到Mac"
+                        if bluetoothTest { message = "可以讲话 · 蓝牙 · 10秒自动结束" }
+                        else { message = onlyLocal ? "可以讲话 · 满10秒自动结束" : "可以讲话 · 正在传送到Mac" }
                         trace("ready_for_speech", run: run)
                         WKInterfaceDevice.current().play(.start)
                         log.info("Ready for speech: capturedFrames=\(Int(self.seconds * 16000))")
@@ -172,11 +204,17 @@ import AuMicCore
                     peakDB = max(peakDB, db)
                     // A dB scale makes quiet speech visible without promising intelligibility.
                     level = Float(max(0, min(1, (db + 65) / 65)))
-                    for chunk in try chunker.append(data) { try await client?.enqueue(chunk) }
+                    if let ble {
+                        try ble.enqueue(data)
+                        bleReceivedFrames = ble.receivedFrames
+                        queuedSeconds = Double(ble.queuedFrames) / 16000
+                    } else {
+                        for chunk in try chunker.append(data) { try await client?.enqueue(chunk) }
+                    }
                     try await client?.check()
                     try Task.checkCancellation()
                     guard lifecycle.isCurrent(run) else { return }
-                    if onlyLocal && seconds >= 10 && state == .recording { beginFinishing(run: run) }
+                    if (onlyLocal || bluetoothTest) && seconds >= 10 && state == .recording { beginFinishing(run: run) }
                 }
                 try Task.checkCancellation()
                 guard lifecycle.isCurrent(run) else { return }
@@ -185,8 +223,20 @@ import AuMicCore
                 try Task.checkCancellation()
                 guard lifecycle.isCurrent(run) else { return }
                 seconds += Double(tail.count / 2) / 16000
-                for chunk in try chunker.append(tail, final: true) { try await client?.enqueue(chunk) }
-                try await client?.finish(finalSequence: chunker.finalSequence, totalFrames: chunker.totalFrames)
+                if let ble {
+                    try ble.enqueue(tail)
+                    try await ble.finish()
+                    bleReceivedFrames = ble.receivedFrames
+                    queuedSeconds = 0
+                    queueHighWater = Double(ble.highWaterFrames) / 16000
+                    message = "蓝牙完成 · \(ble.receivedFrames) 帧 · 停录到确认 \(ble.stopToAckMS) ms"
+                    trace("ble_complete", run: run, details: ble.diagnostics.merging(["stopToAckMS": String(ble.stopToAckMS)]) { _, latest in latest })
+                    ble.cancel()
+                    bluetooth = nil
+                } else {
+                    for chunk in try chunker.append(tail, final: true) { try await client?.enqueue(chunk) }
+                    try await client?.finish(finalSequence: chunker.finalSequence, totalFrames: chunker.totalFrames)
+                }
                 try Task.checkCancellation()
                 guard lifecycle.isCurrent(run) else { return }
                 finishDeadline?.cancel(); finishDeadline = nil
@@ -194,7 +244,7 @@ import AuMicCore
                 try? audio.setActive(false, options: .notifyOthersOnDeactivation)
                 guard move(to: .idle, run: run) else { return }
                 level = 0
-                message = onlyLocal ? String(format: "本地检查结束 · %.1f秒\n峰值 %.0f dB", seconds, peakDB) : "已完成 · Mac确认全部尾音"
+                if !bluetoothTest { message = onlyLocal ? String(format: "本地检查结束 · %.1f秒\n峰值 %.0f dB", seconds, peakDB) : "已完成 · Mac确认全部尾音" }
                 log.info("Completed capture: frames=\(chunker.totalFrames), peakDB=\(self.peakDB)")
                 trace("completed", run: run)
                 transport = nil; worker = nil
@@ -231,7 +281,12 @@ import AuMicCore
         if state == .recording {
             guard move(to: .finishing, run: run) else { return }
             readyToSpeak = false
-            message = localOnly ? "正在结束本地检查…" : "停止收音，等待尾音确认…"
+            if let bluetooth {
+                bluetooth.markStopped()
+                message = "停止收音 · 等待蓝牙尾音确认…"
+            } else {
+                message = localOnly ? "正在结束本地检查…" : "停止收音，等待尾音确认…"
+            }
             stopCapture()
             finishDeadline = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
@@ -258,6 +313,7 @@ import AuMicCore
         trace("cancel_pressed")
         lifecycle.cancel(); state = lifecycle.phase; stopCapture()
         worker?.cancel(); worker = nil; finishDeadline?.cancel(); finishDeadline = nil
+        bluetooth?.cancel(); bluetooth = nil
         let client = transport; transport = nil
         Task { await client?.cancel() }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -276,9 +332,10 @@ import AuMicCore
         engine = nil; inputFormat = nil
     }
     private func fail(_ error: any Error) {
-        trace("failed", details: ["error": describe(error)])
+        trace("failed", details: (bluetooth?.diagnostics ?? [:]).merging(["error": describe(error)]) { _, latest in latest })
         lifecycle.fail(); state = lifecycle.phase
         stopCapture(); worker?.cancel(); worker = nil; finishDeadline?.cancel(); finishDeadline = nil
+        bluetooth?.cancel(); bluetooth = nil
         let client = transport; transport = nil
         Task { await client?.cancel() }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)

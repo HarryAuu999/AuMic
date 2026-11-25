@@ -12,6 +12,8 @@
   },
   "files": [
     { "kind": "group", "name": "Shared Core", "path": "Sources/AuMicCore", "children": [
+      { "path": "BLEADPCM.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
+      { "path": "BLEAudioWire.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
       { "path": "Protocol.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
       { "path": "RecordingLifecycle.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
       { "path": "HTTPTransport.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
@@ -47,7 +49,7 @@
       ],
       "build-settings": {
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "8",
+        "CURRENT_PROJECT_VERSION": "12",
         "DEVELOPMENT_TEAM": "B5KFS8YR4Z",
         "INFOPLIST_KEY_CFBundleDisplayName": "AuMic",
         "IPHONEOS_DEPLOYMENT_TARGET": "26.6",
@@ -74,13 +76,14 @@
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "8",
+        "CURRENT_PROJECT_VERSION": "12",
         "DEVELOPMENT_TEAM": "B5KFS8YR4Z",
         "ENABLE_PREVIEWS": "YES",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_KEY_CFBundleDisplayName": "AuMic",
         "INFOPLIST_KEY_UISupportedInterfaceOrientations": "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown",
         "INFOPLIST_KEY_WKWatchOnly": "YES",
+        "INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription": "通过蓝牙将测试录音直接发送给附近的 Mac。",
         "INFOPLIST_KEY_NSMicrophoneUsageDescription": "AuMic在你点击开始后采集声音并传送到你的Mac供测试回放。",
         "INFOPLIST_KEY_NSLocalNetworkUsageDescription": "AuMic需要连接同一局域网中的Mac接收端。",
         "INFOPLIST_KEY_UIBackgroundModes": [ "audio" ],

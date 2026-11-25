@@ -7,6 +7,7 @@ struct CapturePanel: View {
     let level: Float
     let seconds: Double
     let received: Int
+    var bleReceivedFrames: Int? = nil
     let message: String
     let wakeBeforeStopping: Bool
     var preview = false
@@ -21,7 +22,7 @@ struct CapturePanel: View {
                     Text(preview ? "布局预览 · 未录音" : phase == .finishing ? "已停录" : phase == .recording ? (ready ? "可以讲话" : "准备收音…") : phase.rawValue)
                         .font(.headline).foregroundStyle(ready ? .green : .primary)
                     ProgressView(value: level).tint(.green).accessibilityLabel("麦克风电平")
-                    Text(String(format: "%.1f秒 · 已收%d片", seconds, received))
+                    Text(String(format: "%.1f秒 · %@", seconds, bleReceivedFrames.map { "已收\($0)帧" } ?? "已收\(received)片"))
                         .font(.caption).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
                     Text(wakeBeforeStopping && phase == .recording ? "仍在采集 · 抬腕唤醒后点停止" : message)
                         .font(.caption2).fixedSize(horizontal: false, vertical: true)
