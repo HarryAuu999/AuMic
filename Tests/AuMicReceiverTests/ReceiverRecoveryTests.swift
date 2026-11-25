@@ -35,7 +35,7 @@ struct ReceiverRecoveryTests {
         }
         #expect(input == (badConfig ? "original" : "user-headset"))
         #expect(!model.pending)
-        #expect(model.route.contains("已退出"))
+        #expect(model.route == "已停用手表麦克风")
         #expect(ReceiverModel.canQuit(in: root))
     }
 

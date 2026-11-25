@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var recorder = RecorderModel()
+    @AppStorage("useBluetoothForCapture") private var useBLEForCapture = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isLuminanceReduced) private var luminanceReduced
     #if DEBUG
@@ -23,35 +24,47 @@ struct ContentView: View {
         }
         #if DEBUG
         .task {
-            if CommandLine.arguments.contains("--check-connection") { recorder.probe() }
+            if !useBLEForCapture && CommandLine.arguments.contains("--check-connection") { recorder.probe() }
         }
         #endif
+        .onChange(of: useBLEForCapture) { _, _ in recorder.resetTransportStatus() }
         .onChange(of: scenePhase, initial: true) { _, phase in recorder.sceneChanged(phase) }
     }
     @ViewBuilder private var normalContent: some View {
         if recorder.busy && !recorder.probeBusy {
             CapturePanel(phase: recorder.state, ready: recorder.readyToSpeak, level: recorder.level,
-                         seconds: recorder.seconds, received: recorder.received, message: recorder.message,
+                         seconds: recorder.seconds, received: recorder.received, bleReceivedFrames: recorder.bleReceivedFrames, message: recorder.message,
                          wakeBeforeStopping: luminanceReduced || scenePhase != .active,
                          onStopPressChanged: { recorder.stopPressChanged($0) },
                          onStop: { recorder.stop() }, onCancel: { recorder.cancel() })
         } else {
             ScrollView {
                 VStack(spacing: 9) {
-                    Text("AuMic · M1 · 8").font(.headline)
+                    Text("AuMic · 12").font(.headline)
                     Text(recorder.state.rawValue).foregroundStyle(recorder.state == .failed ? .red : .green)
-                    Text(recorder.message).font(.caption2).fixedSize(horizontal: false, vertical: true)
-                    Button(recorder.localOnly ? "10秒本地检查" : "开始采集") { recorder.start() }.disabled(recorder.busy)
-                    Button("测试连接") { recorder.probe() }.disabled(recorder.busy)
-                    Toggle("只检查麦克风", isOn: $recorder.localOnly).font(.caption2).disabled(recorder.busy)
-                    Picker("分片", selection: $recorder.batchMS) {
-                        Text("250ms").tag(250); Text("500ms").tag(500); Text("1000ms").tag(1000)
+                    Text(useBLEForCapture && recorder.state == .idle && recorder.bleReceivedFrames == nil
+                         ? "蓝牙直连 · 10 秒" : recorder.message)
+                        .font(.caption2).fixedSize(horizontal: false, vertical: true)
+                    Button(!useBLEForCapture && recorder.localOnly ? "10秒本地检查" : "开始采集") {
+                        recorder.start(bluetoothTest: useBLEForCapture)
                     }.disabled(recorder.busy)
-                    Text(String(format: "%.1f秒 · 已收%d片\n排队%.1fs · RTT%.0fms", recorder.seconds, recorder.received, recorder.queuedSeconds, recorder.rtt)).font(.caption2)
+                    Toggle("蓝牙传输", isOn: $useBLEForCapture)
+                        .disabled(recorder.busy)
+                        .accessibilityHint("关闭时使用 Wi-Fi")
+                    if !useBLEForCapture {
+                        Button("测试连接") { recorder.probe() }.disabled(recorder.busy)
+                        Toggle("只检查麦克风", isOn: $recorder.localOnly).font(.caption2).disabled(recorder.busy)
+                        Picker("分片", selection: $recorder.batchMS) {
+                            Text("250ms").tag(250); Text("500ms").tag(500); Text("1000ms").tag(1000)
+                        }.disabled(recorder.busy)
+                        Text(String(format: "%.1f秒 · 已收%d片\n排队%.1fs · RTT%.0fms", recorder.seconds, recorder.received, recorder.queuedSeconds, recorder.rtt)).font(.caption2)
+                    }
                     if let ms = recorder.firstAckMS {
                         Text(String(format: "首确认%.0fms · 峰值排队%.1fs", ms, recorder.queueHighWater)).font(.caption2)
                     }
-                    Text("HTTP未加密 · 仅测试句").font(.caption2).foregroundStyle(.secondary)
+                    if !useBLEForCapture {
+                        Text("HTTP未加密 · 仅测试句").font(.caption2).foregroundStyle(.secondary)
+                    }
                 }.padding(.horizontal, 6)
             }
         }

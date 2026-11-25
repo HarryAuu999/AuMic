@@ -24,7 +24,7 @@ final class HTTPServer: @unchecked Sendable {
     private var audioOnly = false
     private var listening = false
     private var feedback = ""
-    private let modeUpdate: @Sendable (String, Bool, Bool) -> Void
+    private let modeUpdate: @Sendable (String, Bool, Bool, Bool, String, String, String) -> Void
     private let store: SessionStore
     private let live: LiveOutputs?
     private let playbackFile: URL
@@ -32,7 +32,7 @@ final class HTTPServer: @unchecked Sendable {
     private let host: String
     private let port: UInt16
     private let update: @Sendable (String, [SessionSnapshot], [PlaybackSnapshot]) -> Void
-    init(host: String, port: UInt16, token: String, directory: URL, outputUID: String? = nil, managed: Bool = false, modeUpdate: @escaping @Sendable (String, Bool, Bool) -> Void = { _,_,_ in }, update: @escaping @Sendable (String, [SessionSnapshot], [PlaybackSnapshot]) -> Void) throws {
+    init(host: String, port: UInt16, token: String, directory: URL, outputUID: String? = nil, managed: Bool = false, modeUpdate: @escaping @Sendable (String, Bool, Bool, Bool, String, String, String) -> Void = { _,_,_,_,_,_,_ in }, update: @escaping @Sendable (String, [SessionSnapshot], [PlaybackSnapshot]) -> Void) throws {
         self.managed = managed
         self.modeUpdate = modeUpdate
         mode = InputMode(journal: directory.deletingLastPathComponent().appendingPathComponent("input-recovery.json"), target: InputDevices.inputUID, current: InputDevices.current, select: InputDevices.select)
@@ -49,11 +49,11 @@ final class HTTPServer: @unchecked Sendable {
         queue.async { [self] in
             do {
                 guard listening, live?.deviceUID == InputDevices.sendUID else { throw ProtocolFailure(503, "请检查监听地址及实时输出配置") }
-                guard !linkDictation || DictationShortcut.trusted else { throw ProtocolFailure(403, "先点授权按钮，在系统设置中允许辅助功能") }
+                guard !linkDictation || DictationShortcut.trusted else { throw ProtocolFailure(403, "请在设置中授权发送听写快捷键") }
                 guard !busy else { throw ProtocolFailure(409, "请先停止录音并等待尾音") }
                 _ = try InputDevices.resolve(InputDevices.sendUID)
                 if prepared {
-                    guard try InputDevices.current() == InputDevices.inputUID else { throw ProtocolFailure(409, "输入已改选，请退出模式") }
+                    guard try InputDevices.current() == InputDevices.inputUID else { throw ProtocolFailure(409, "Mac 输入已改变，请先点“恢复原麦克风”") }
                 } else { try mode.prepare() }
                 prepared = true
                 self.bringForward = bringForward && linkDictation
@@ -73,7 +73,7 @@ final class HTTPServer: @unchecked Sendable {
                 prepared = false
                 audioOnly = false
                 link = makeLink()
-                feedback = "已退出 Watch 麦克风模式"
+                feedback = "已停用手表麦克风"
             } catch { feedback = error.localizedDescription }
             publish(nil)
         }
@@ -132,8 +132,8 @@ final class HTTPServer: @unchecked Sendable {
         if let data = try? JSONEncoder().encode(control) { try? data.write(to: playbackFile.deletingLastPathComponent().appendingPathComponent("dictation-link-status.json"), options: .atomic) }
         if managed {
             let uid = (try? InputDevices.current()) ?? "未知"
-            let state = prepared ? link.detail : mode.pending ? "有待恢复的输入，请确认听写关闭并退出模式" : "尚未启用"
-            modeUpdate([feedback, listening ? "接收端在线" : "接收端离线", "输入 " + uid, state].filter { !$0.isEmpty }.joined(separator: " · "), prepared, mode.pending)
+            let state = prepared ? link.detail : mode.pending ? "有待恢复的输入，请先结束听写" : "尚未启用"
+            modeUpdate([feedback, listening ? "接收端在线" : "接收端离线", "输入 " + uid, state].filter { !$0.isEmpty }.joined(separator: " · "), prepared, mode.pending, listening, uid, link.state.rawValue, feedback)
         }
         update(Self.receiverEvent(message, managed: managed, link: link), store.snapshots, playback)
     }

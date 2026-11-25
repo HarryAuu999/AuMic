@@ -2,10 +2,12 @@ import AppKit
 import CoreGraphics
 import CoreAudio
 import AuMicCore
+import OSLog
 
 /// Product adapter. Never invoked by tests or at startup; only a user-armed Watch session.
 /// Optional activation preserves the running app’s native key window and responder.
 enum DictationShortcut {
+    private static let log = Logger(subsystem: "com.harry.aumic.mac", category: "DictationShortcut")
     @MainActor static func requestPermission() {
         _ = CGRequestPostEventAccess()
     }
@@ -42,7 +44,10 @@ enum DictationShortcut {
                   let down = CGEvent(keyboardEventSource: source, virtualKey: 2, keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: 2, keyDown: false) else { throw ProtocolFailure(500, "无法创建快捷键事件") }
             down.flags = flags; up.flags = flags
-            down.postToPid(target.processIdentifier); up.postToPid(target.processIdentifier)
+            // Match the keyboard event route verified with the Codex composer in M2.5.
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            log.info("Posted \(option, privacy: .public) through the system keyboard stream; Codex pid=\(target.processIdentifier)")
         }
     }
 }
