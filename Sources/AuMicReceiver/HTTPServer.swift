@@ -82,8 +82,15 @@ final class HTTPServer: @unchecked Sendable {
         queue.async { [self] in
             do {
                 let parameters = NWParameters.tcp
-                parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
-                let listener = try NWListener(using: parameters)
+                let listener: NWListener
+                if host.hasSuffix(".local") {
+                    parameters.requiredInterfaceType = .wifi
+                    listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
+                } else {
+                    // Preserve explicit IP bindings, including loopback-only tests.
+                    parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
+                    listener = try NWListener(using: parameters)
+                }
                 self.listener = listener
                 listener.stateUpdateHandler = { [weak self] state in
                     guard let self else { return }
