@@ -1,6 +1,6 @@
 import Foundation
 
-/// Queue-confined, one-shot opt-in. A posted toggle is an intent, never a ready acknowledgement.
+/// Queue-confined, explicitly armed. A posted toggle is an intent, never a ready acknowledgement.
 public final class DictationLink {
     public enum State: String { case disabled, armed, requested, draining, ended, uncertain }
     public private(set) var state: State = .disabled
@@ -14,7 +14,7 @@ public final class DictationLink {
     }
     public func arm() throws {
         guard state != .requested && state != .draining else { throw ProtocolFailure(409, "请先停止手表并等待尾音") }
-        state = .armed; sessionID = nil; detail = "已启用一次实验；等待手表开始"
+        state = .armed; sessionID = nil; detail = "已启用手表听写；等待开始"
     }
     public func start(id: String) throws {
         if state == .disabled { return }
@@ -22,7 +22,7 @@ public final class DictationLink {
             guard state == .requested || state == .draining || state == .ended else { throw ProtocolFailure(409, detail) }
             return
         }
-        guard state == .armed else { throw ProtocolFailure(409, "联动需人工复位：确认Codex听写关闭后重新启用") }
+        guard state == .armed || state == .ended else { throw ProtocolFailure(409, "联动需人工复位：确认Codex听写关闭后重新启用") }
         sessionID = id
         // Set uncertainty BEFORE invoking a side effect; never retry an ambiguous toggle.
         state = .uncertain

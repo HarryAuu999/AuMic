@@ -23,7 +23,7 @@ final class BLEAudioRecording {
 
     let file: URL
     private(set) var metrics = Metrics()
-    private let sink: WAVConsumer
+    private let sink: any PCMConsumer
     private let startedAt = ContinuousClock.now
     private var lastPacket: ContinuousClock.Instant?
     private var stopMarker: ContinuousClock.Instant?
@@ -32,6 +32,11 @@ final class BLEAudioRecording {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         file = directory.appendingPathComponent("BLE-\(UUID().uuidString).wav")
         sink = try WAVConsumer(url: file)
+    }
+
+    init(file: URL, sink: any PCMConsumer) {
+        self.file = file
+        self.sink = sink
     }
 
     func append(offset: Int, payload: Data, compressed: Bool = false) throws {
@@ -87,12 +92,50 @@ final class BLEAudioRecording {
     }
 
     func fail(_ error: String) {
+        metrics.complete = false
         metrics.error = error
         sink.cancel()
         try? saveMetrics()
     }
 
     private func saveMetrics() throws {
-        try JSONEncoder().encode(metrics).write(to: file.deletingPathExtension().appendingPathExtension("json"), options: .atomic)
+        try JSONEncoder().encode(metrics).write(to: file.deletingPathExtension().appendingPathExtension("ble.json"), options: .atomic)
     }
+}
+
+// Coalesce small radio packets before writing to the same store and live output as Wi-Fi.
+final class BLESessionSink: PCMConsumer {
+    private let store: SessionStore
+    private let id: String
+    private var chunker = PCMChunker(milliseconds: 250)
+    private var onFirstPCM: (() throws -> Void)?
+
+    init(store: SessionStore, id: String, onFirstPCM: (() throws -> Void)? = nil) {
+        self.store = store
+        self.id = id
+        self.onFirstPCM = onFirstPCM
+    }
+
+    private func write(_ chunks: [PCMChunk]) throws {
+        for chunk in chunks {
+            _ = try store.append(id: id, sequence: chunk.sequence, start: chunk.startFrame,
+                                 frames: chunk.frames, body: chunk.data)
+        }
+    }
+
+    func append(_ chunk: PCMChunk) throws {
+        if let start = onFirstPCM {
+            onFirstPCM = nil
+            try start()
+        }
+        try write(chunker.append(chunk.data))
+    }
+
+    func finish() throws {
+        try write(chunker.append(Data(), final: true))
+        _ = try store.stop(id: id, request: StopRequest(finalSequence: chunker.finalSequence,
+                                                         totalFrames: chunker.totalFrames))
+    }
+
+    func cancel() { store.fail(id: id, reason: "蓝牙收音中断") }
 }

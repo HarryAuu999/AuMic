@@ -1,5 +1,29 @@
 # A · Apple Watch 独立 Wi-Fi
 
+## 2026-11-29 Wi-Fi 启动恢复 · Mac 0.4.8 / Watch build 17
+
+- build 14 的 Wi-Fi 启动依赖一次对 `.local` 的健康检查。请求超时直接终止，录音会话从未创建。替身测试复现了同一个 `NSURLErrorDomain -1001`，第一轮超时、第二轮会恢复的情况下依然无法采集。
+- 新版本在建会话前对可恢复的连接错误限次重试；名称不可达时尝试构建配置里自动取得的 Mac Wi-Fi 私有 IPv4。Mac 需用部署时已有的共享凭据证明身份，手表再向备用地址送录音请求。探测本身无凭据，拒绝重定向，同一会话从建立到尾音留在已选地址。正常名称连接仍支持旧版 Mac；备用地址需 0.4.8 接收端。Mac 换网后仍先试名称，生成时的备用 IPv4 可能过期。
+- 45 项 Swift 测试及本机 TCP 合成音频回归通过，覆盖首请求超时后恢复、名称超时后通过备用地址录完整段、备用地址认错接收端时不发送凭据、Mac 实际 TCP 验证身份回应及旧协议。Mac 0.4.8 和 Watch build 17 已用原应用身份安装并核实。
+- 真机按 Wi-Fi → 蓝牙 → Wi-Fi 完成三段。依次为 `7FFB029A`（5.40 秒／86,400 帧）、`70030213`（4.40 秒／70,400 帧，BLE 旁证记录完整）、`1FABA659`（6.60 秒／105,600 帧）。三段接收、WAV 和 BlackHole 播放帧数一致，用户反馈两种模式都能识别。首段 Wi-Fi 记录一次播放队列暂空，蓝牙及切回 Wi-Fi 这两段为零，切回时未重现启动超时。
+- 短暂超时直接导致启动失败的应用缺陷已修复。日志没有区分这轮命中重试、备用地址还是直接成功，也不足以确认上次手表的首次网络请求为何超时。局域网长期不可达，或换网后名称与备用地址都不可用时，仍可能启动失败。
+
+## 2026-11-28 Build 14 从蓝牙切回 Wi-Fi 超时
+
+Mac 0.4.7 / Watch build 14 完成蓝牙长测后，用户关闭「蓝牙传输」，点击「开始采集」失败。手表诊断记录 23:52:48 选择 `wifi`，约 2.19 秒后仍在连接阶段并报「请求超时。」Mac 没有生成新的录音会话。现场从 Mac 经当前 `.local` 名称及 Wi-Fi 地址访问 `/health` 均返回 HTTP 200，可确认 Mac 接收服务运行。随后用户单点「测试连接」也报「请求超时」，将故障范围缩小到手表获取 Mac HTTP 响应的环节，尚未区分手表实际网络、局域网名称解析与设备间连通性。手表诊断副本在本机 `.local/watch14-wifi-failure.jsonl`。
+
+11 月 29 日接线对照。用户确认 Watch 与 Mac 连接同名 Wi-Fi，iPhone 接 USB 后手表「测试连接」仍报「请求超时」。Xcode 识别出有线 iPhone，重试后成功读取 Watch 控制诊断，文件为 `.local/watch14-wifi-wired-retry.jsonl`。当前 Watch 日志捕获采集启动超时，单独探测尚无 DNS 或连接阶段诊断。Mac 的 IPv4、IPv6 本机访问均返回 HTTP 200，短时接收端 TCP 观察窗口只见监听端口。Mac HTTP/HTTPS 系统代理处于开启状态，未做关闭代理对照，不能据此归因。
+
+同日，用户确认 iPhone Safari 用 Mac 当前局域网 IPv4 地址及同一 `.local` 名称访问 `/health` 均成功，返回 `{"available":true,"protocolVersion":1}`。Build 14 的二进制和 HTTP 例外配置均使用当前 Mac 的 `.local` 名称和端口，已排除候选打包了旧地址。接下来直接在 Watch 上对照数字地址和名称，以区分 Watch 的名称解析、连接路径或请求超时。
+
+已在临时目录构建并签名同一应用标识的 Watch 对照候选，通过调试启动参数测试名称与 IPv4，分别使用 2 秒和 8 秒的请求超时。对照只读取 `/health`。接线时 Xcode 两次在开发隧道建立阶段报 CoreDevice 4000 / RemotePairing 1001，随后只读锁屏状态探测也超时。候选未安装，无 Watch 地址对照结果，待手表解锁、AuMic 在前台时重试。
+
+用户解锁并打开 AuMic 后重试。Xcode 一度列出手表已连接，安装仍先后因 RSD 设备分配失败和开发隧道超时而中止，只读应用列表也在连接后断开。对照候选没有部署成功，未获得手表数字地址测试结果。开发隧道日志出现多个 `utun` 接口和超时，尚无关闭代理对照，不能归因。接线和保持 AuMic 前台均已尝试。
+
+用户取消 Xcode 开发配对后，iPhone 的 Watch App 仍列出手表。只读设备列表只见已通过 USB 连接的 iPhone，Device Hub 已打开附近设备配对并在等待。按 Xcode 27 的配对流程，下一步从手表「开发者模式」页面发起与 Mac 的配对。用户说明第一次连接成功时也开启了 VPN。VPN 可能影响 Xcode 的设备通信，但当前证据不足以确认它是开发配对或 AuMic Wi-Fi 超时的原因。[Apple 演示](https://developer.apple.com/videos/play/wwdc2026/260/) · [论坛案例](https://developer.apple.com/forums/thread/829704) · [Apple VPN 排查说明](https://developer.apple.com/documentation/technotes/tn3158-resolving-xcode-15-device-connection-issues)。
+
+开发配对恢复后完成手表真机地址对照。相同的 Mac 接收端和端口，第一组中手表以局域网 IPv4 请求在 340 ms 收到 HTTP 200，`.local` 请求超时。第二组中两种地址均超时。两组的错误都是 `NSURLErrorDomain -1001`。从发请求到应用记录错误的壁钟时间超过设定超时，无法据此推算网络延迟。结论限于手表至少一次能访问同一接收端，而名称访问在两轮均失败，数字地址也并非稳定。仍需区分手表名称解析、所选地址的实际连接与网络路径变化。证据为 `.local/wifi-address-probe-final-result.json`。测试后原位恢复 Watch build 14，CoreDevice 已读回实机版本。未改产品配置或 VPN。
+
 ## 2026-11-26 家中实测
 
 - 对照。iPhone 在场，手表 build 12 关闭「蓝牙传输」，点「测试连接」显示成功。Mac 0.4.3 于 00:11:08 收到 HTTP 健康检查。

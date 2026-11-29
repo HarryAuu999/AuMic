@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct ProtocolFailure: Error, LocalizedError, Sendable {
@@ -17,6 +18,9 @@ public struct Acknowledgement: Codable, Sendable {
     public let ack: Int
     public let totalFrames: Int
     public let complete: Bool
+    public init(ack: Int, totalFrames: Int, complete: Bool) {
+        self.ack = ack; self.totalFrames = totalFrames; self.complete = complete
+    }
 }
 public struct StopRequest: Codable, Sendable {
     public let finalSequence: Int
@@ -24,9 +28,26 @@ public struct StopRequest: Codable, Sendable {
     public init(finalSequence: Int, totalFrames: Int) { self.finalSequence = finalSequence; self.totalFrames = totalFrames }
 }
 public struct Health: Codable, Sendable {
+    public static let addressChallengeHeader = "X-AuMic-Address-Challenge"
     public let protocolVersion: Int
     public let available: Bool
-    public init(available: Bool) { protocolVersion = 1; self.available = available }
+    public let addressProof: Data?
+    public init(available: Bool, addressProof: Data? = nil) {
+        protocolVersion = 1; self.available = available; self.addressProof = addressProof
+    }
+    public static func proveAddress(_ challenge: UUID, token: String) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: addressMessage(challenge), using: addressKey(token)))
+    }
+    public func confirmsAddress(_ challenge: UUID, token: String) -> Bool {
+        guard let addressProof else { return false }
+        return HMAC<SHA256>.isValidAuthenticationCode(addressProof, authenticating: Self.addressMessage(challenge), using: Self.addressKey(token))
+    }
+    private static func addressMessage(_ challenge: UUID) -> Data {
+        Data("AuMic Wi-Fi address v1:\(challenge.uuidString)".utf8)
+    }
+    private static func addressKey(_ token: String) -> SymmetricKey {
+        SymmetricKey(data: Data(token.utf8))
+    }
 }
 public struct PCMChunk: Sendable, Equatable {
     public let sequence: Int

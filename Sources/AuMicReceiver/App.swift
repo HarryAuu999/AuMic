@@ -85,13 +85,12 @@ struct AuMicReceiverApp: App {
     @State private var linkDictation = true
     @State private var confirmExit = false
     @StateObject private var model = ReceiverModel()
-    @StateObject private var bleReceiver = BLEAudioReceiver()
     @State private var settingsOpen = false
     @State private var detailsOpen = false
     private var receivingAudio: Bool { model.sessions.contains { $0.state == "receiving" } }
     private var playingTail: Bool { model.playback.contains { $0.state == "draining" } }
     private var canRearm: Bool {
-        model.prepared && linkDictation && (model.linkState == "ended" || model.linkState == "uncertain")
+        model.prepared && linkDictation && model.linkState == "uncertain"
     }
     private var title: String {
         if model.pending && !model.prepared { return "需要恢复原麦克风" }
@@ -147,12 +146,12 @@ struct AuMicReceiverApp: App {
                 LabeledContent("Codex 听写", value: linkDictation ? "由手表开始和停止" : "在 Codex 手动开始和停止")
                 Divider()
                 HStack {
-                    Text(model.online ? "Mac 接收端在线" : "Mac 接收端离线").foregroundStyle(.secondary)
+                    Text(model.online ? "Mac 接收服务已启动" : "Mac 接收服务未启动").foregroundStyle(.secondary)
                     Spacer()
                     Button(detailsOpen ? "收起详情" : "连接与录音详情") { detailsOpen.toggle() }
                 }
                 if detailsOpen {
-                BLEExperimentView(root: ReceiverModel.configuredRoot, receiver: bleReceiver)
+                Text(model.route).foregroundStyle(.secondary)
                 Text(model.address).textSelection(.enabled)
                 Text(model.message).foregroundStyle(.secondary)
                 Text("可信局域网 HTTP 测试版 · 音频未加密，请只说测试句。\nWatch 点“测试连接”后，此处应显示健康检查；这不代表真机录音已验收。")

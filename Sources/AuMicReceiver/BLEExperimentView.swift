@@ -1,34 +1,27 @@
-import AppKit
+import Foundation
 import AuMicCore
 @preconcurrency import CoreBluetooth
-import SwiftUI
 
-@MainActor final class BLEAudioReceiver: NSObject, ObservableObject, @preconcurrency CBPeripheralManagerDelegate {
-    @Published private(set) var active = false
-    @Published private(set) var message = "开启后，手表可找到这台 Mac。"
-    @Published private(set) var recording: URL?
+final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
+    private(set) var message = "蓝牙未开启"
+    private weak var server: HTTPServer?
+    private var sessionID: String?
+    private var waitingForDrain = false
     private var manager: CBPeripheralManager?
     private var notify: CBMutableCharacteristic?
     private var serviceID: CBUUID?
     private var token = ""
-    private var directory: URL?
     private var sender: CBCentral?
     private var transfer: BLEAudioRecording?
     private var pendingStatus: (CBCentral, Data)?
     private var lastReportedFrames = 0
-    private var timeout: Task<Void, Never>?
-
-    func start(root: URL) {
-        do {
-            let settings = try JSONDecoder().decode(LocalSettings.self, from: Data(contentsOf: root.appendingPathComponent(".local/config.json")))
-            guard !settings.token.isEmpty else { throw ProtocolFailure(400, "缺少 AuMic 配置") }
-            token = settings.token
-            serviceID = CBUUID(string: BLEAudioWire.service(token: token))
-            directory = root.appendingPathComponent(".local/ble-recordings", isDirectory: true)
-            message = "正在开启蓝牙接收…"
-            active = true
-            manager = CBPeripheralManager(delegate: self, queue: nil)
-        } catch { message = error.localizedDescription }
+    func start(server: HTTPServer, queue: DispatchQueue, token: String) {
+        guard manager == nil else { return }
+        self.server = server
+        self.token = token
+        serviceID = CBUUID(string: BLEAudioWire.service(token: token))
+        message = "正在开启蓝牙接收…"
+        manager = CBPeripheralManager(delegate: self, queue: queue)
     }
 
     func stop() {
@@ -39,7 +32,6 @@ import SwiftUI
         manager = nil
         notify = nil
         pendingStatus = nil
-        active = false
         message = "已关闭蓝牙接收。"
     }
 
@@ -55,11 +47,19 @@ import SwiftUI
             service.characteristics = [stream, status]
             notify = status
             peripheral.add(service)
-        case .poweredOff, .unauthorized, .unsupported:
-            stop()
-            message = "蓝牙无法使用。请检查 Mac 蓝牙和 AuMic 的蓝牙权限。"
+        case .poweredOff, .resetting:
+            connectionUnavailable(peripheral.state == .poweredOff ? "Mac 蓝牙已关闭" : "Mac 蓝牙已重置")
+        case .unauthorized, .unsupported:
+            connectionUnavailable("蓝牙无法使用。请检查 Mac 蓝牙和 AuMic 的蓝牙权限。")
         default: break
         }
+    }
+
+    private func connectionUnavailable(_ reason: String) {
+        handleDisconnect(reason)
+        notify = nil
+        pendingStatus = nil
+        message = reason
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: (any Error)?) {
@@ -96,7 +96,7 @@ import SwiftUI
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
-        if sender?.identifier == central.identifier { fail("手表蓝牙连接已断开", notifyWatch: false) }
+        if sender?.identifier == central.identifier { handleDisconnect("手表蓝牙连接已断开") }
         if pendingStatus?.0.identifier == central.identifier { pendingStatus = nil }
     }
 
@@ -106,22 +106,21 @@ import SwiftUI
     }
 
     private func begin(_ data: Data, from central: CBCentral) -> Bool {
-        guard data == BLEAudioWire.begin(token: token), transfer == nil, pendingStatus == nil, let directory else { return false }
+        guard data == BLEAudioWire.begin(token: token), transfer == nil, pendingStatus == nil else { return false }
         do {
-            transfer = try BLEAudioRecording(directory: directory)
+            guard let server else { return false }
+            let recording = try server.beginBLE()
+            sessionID = recording.id
+            transfer = recording.recording
             sender = central
             lastReportedFrames = 0
             message = "手表已连接 · 等待音频"
-            send(.ready, frames: 0, to: central)
-            timeout = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(25))
-                if !Task.isCancelled { self?.fail("蓝牙录音超时") }
-            }
             return true
         } catch { message = error.localizedDescription; return false }
     }
 
     private func receive(_ data: Data, into transfer: BLEAudioRecording, from central: CBCentral) throws {
+        guard !waitingForDrain else { throw ProtocolFailure(409, "蓝牙会话已结束收音") }
         let packet = try BLEAudioWire.read(data)
         switch packet.kind {
         case .audio, .adpcm:
@@ -142,18 +141,37 @@ import SwiftUI
                 throw ProtocolFailure(400, "蓝牙收尾数据无效")
             }
             try transfer.finish(expectedFrames: packet.value, peakQueueFrames: metrics.value, watchElapsedMS: timing.value)
-            recording = transfer.file
-            let result = transfer.metrics
-            message = "蓝牙已收齐 \(result.frames) 帧 · 缺帧 0 · 停录时已收到 \(result.framesAtStop ?? 0) 帧\n最大收包间隔 \(result.maxPacketGapMS) ms · 积压峰值 \(result.watchPeakQueueFrames ?? 0) 帧"
-            clearTransfer()
-            send(.complete, frames: result.frames, to: central)
+            waitingForDrain = true
+            if let sessionID { server?.uploadedBLE(id: sessionID) }
         default: throw ProtocolFailure(400, "蓝牙音频消息顺序无效")
         }
     }
 
+    func poll(sessions: [SessionSnapshot], playback: [PlaybackSnapshot], link: DictationLink) {
+        guard let sessionID, let transfer else { return }
+        let session = sessions.first { $0.sessionID == sessionID }
+        let output = playback.first { $0.sessionID == sessionID }
+        if session?.state == "failed" || output?.state == "failed" || (link.sessionID == sessionID && link.state == .uncertain) {
+            fail(session?.error ?? output?.error ?? link.detail)
+        } else if waitingForDrain && output?.state == "drained" {
+            if let sender { send(.complete, frames: transfer.metrics.frames, to: sender) }
+            message = "蓝牙尾音已播完"
+            clearTransfer()
+        }
+    }
+
+    private func handleDisconnect(_ reason: String) {
+        if waitingForDrain {
+            // A validated stop already arrived. Let Mac finish playback and end dictation.
+            sender = nil
+        } else {
+            fail(reason, notifyWatch: false)
+        }
+    }
+
     private func clearTransfer() {
-        timeout?.cancel()
-        timeout = nil
+        sessionID = nil
+        waitingForDrain = false
         transfer = nil
         sender = nil
     }
@@ -161,7 +179,7 @@ import SwiftUI
     private func fail(_ error: String, notifyWatch: Bool = true) {
         guard let transfer else { return }
         transfer.fail(error)
-        if transfer.metrics.frames > 0 { recording = transfer.file }
+        if let sessionID { server?.abortBLE(id: sessionID, reason: error) }
         message = "蓝牙未收齐 · 已收 \(transfer.metrics.frames) 帧 · \(error)"
         if notifyWatch, let sender { send(.failed, frames: transfer.metrics.frames, to: sender) }
         clearTransfer()
@@ -171,27 +189,5 @@ import SwiftUI
         guard let manager, let notify else { return }
         let data = BLEAudioWire.packet(kind, frames)
         pendingStatus = manager.updateValue(data, for: notify, onSubscribedCentrals: [central]) ? nil : (central, data)
-    }
-}
-
-struct BLEExperimentView: View {
-    let root: URL
-    @ObservedObject var receiver: BLEAudioReceiver
-
-    var body: some View {
-        DisclosureGroup("蓝牙直连实验") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(receiver.message)
-                HStack {
-                    Button(receiver.active ? "停止蓝牙接收" : "开启蓝牙接收") {
-                        if receiver.active { receiver.stop() }
-                        else { receiver.start(root: root) }
-                    }
-                    if let recording = receiver.recording {
-                        Button("回放蓝牙录音") { NSWorkspace.shared.open(recording) }
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
     }
 }

@@ -40,13 +40,13 @@ struct ContentView: View {
         } else {
             ScrollView {
                 VStack(spacing: 9) {
-                    Text("AuMic · 12").font(.headline)
+                    Text("AuMic · 17").font(.headline)
                     Text(recorder.state.rawValue).foregroundStyle(recorder.state == .failed ? .red : .green)
                     Text(useBLEForCapture && recorder.state == .idle && recorder.bleReceivedFrames == nil
-                         ? "蓝牙直连 · 10 秒" : recorder.message)
+                         ? "通过蓝牙直连 Mac" : recorder.message)
                         .font(.caption2).fixedSize(horizontal: false, vertical: true)
                     Button(!useBLEForCapture && recorder.localOnly ? "10秒本地检查" : "开始采集") {
-                        recorder.start(bluetoothTest: useBLEForCapture)
+                        recorder.start(useBluetooth: useBLEForCapture)
                     }.disabled(recorder.busy)
                     Toggle("蓝牙传输", isOn: $useBLEForCapture)
                         .disabled(recorder.busy)

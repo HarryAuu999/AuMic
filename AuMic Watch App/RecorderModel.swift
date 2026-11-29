@@ -82,7 +82,8 @@ import AuMicCore
     }
     private func makeTransport(run: UUID? = nil) throws -> WatchTransport {
         guard let url = URL(string: LocalConfig.address), url.scheme == "http", url.host != nil, !LocalConfig.token.isEmpty else { throw ProtocolFailure(400, "请先在Mac运行启动入口生成配置") }
-        return WatchTransport(base: url, token: LocalConfig.token) { [weak self] progress in
+        let fallback = LocalConfig.fallbackAddress.flatMap { URL(string: $0) }
+        return WatchTransport(base: url, token: LocalConfig.token, fallback: fallback) { [weak self] progress in
             Task { @MainActor [weak self] in
                 guard let self, let run, self.lifecycle.isCurrent(run) else { return }
                 if self.firstAckMS == nil { self.firstAckMS = Date().timeIntervalSince(self.startRequested) * 1000 }
@@ -119,16 +120,16 @@ import AuMicCore
         readyToSpeak = false
     }
 
-    func start(bluetoothTest: Bool = false) {
+    func start(useBluetooth: Bool = false) {
         guard !busy, let run = lifecycle.begin() else { return }
         state = lifecycle.phase
         resetCaptureMetrics()
         loggedFirstPCM = false
-        bleReceivedFrames = bluetoothTest ? 0 : nil
+        bleReceivedFrames = useBluetooth ? 0 : nil
         message = "正在连接，请稍候再讲话"
-        trace("start_pressed", run: run, details: ["transport": bluetoothTest ? "ble" : localOnly ? "local" : "wifi"])
+        trace("start_pressed", run: run, details: ["transport": useBluetooth ? "ble" : localOnly ? "local" : "wifi"])
         startRequested = Date()
-        let onlyLocal = localOnly && !bluetoothTest
+        let onlyLocal = localOnly && !useBluetooth
         let milliseconds = batchMS
         worker = Task { [self] in
             do {
@@ -136,7 +137,7 @@ import AuMicCore
                 guard lifecycle.isCurrent(run) else { return }
                 guard granted else { throw ProtocolFailure(403, "未允许麦克风权限，请在手表设置中允许AuMic使用麦克风") }
                 let ble: BLEAudioSender?
-                if bluetoothTest {
+                if useBluetooth {
                     let sender = BLEAudioSender()
                     bluetooth = sender
                     ble = sender
@@ -156,7 +157,7 @@ import AuMicCore
                 }
                 guard activated else { throw ProtocolFailure(500, "音频会话未激活") }
                 let client: WatchTransport?
-                if onlyLocal || bluetoothTest { client = nil } else {
+                if onlyLocal || useBluetooth { client = nil } else {
                     let new = try makeTransport(run: run); transport = new; client = new
                     _ = try await new.health()
                     guard lifecycle.isCurrent(run) else { await new.cancel(); return }
@@ -167,7 +168,7 @@ import AuMicCore
                 let converter = PCMConverter()
                 var chunker = PCMChunker(milliseconds: milliseconds)
                 guard move(to: .recording, run: run) else { return }
-                message = "正在启动麦克风，请稍候"
+                message = useBluetooth ? "正在等待 Mac 确认蓝牙音频…" : "正在启动麦克风，请稍候"
                 startWatchdog(run: run)
                 for try await buffer in stream {
                     try Task.checkCancellation()
@@ -190,9 +191,9 @@ import AuMicCore
                     }
                     // Keep all startup PCM. Signal readiness only after actual converted input
                     // has accumulated 200ms, rather than immediately after engine.start().
-                    if !readyToSpeak, seconds >= 0.2, state == .recording {
+                    if !readyToSpeak, seconds >= 0.2, state == .recording, ble == nil || (ble?.receivedFrames ?? 0) > 0 {
                         readyToSpeak = true
-                        if bluetoothTest { message = "可以讲话 · 蓝牙 · 10秒自动结束" }
+                        if useBluetooth { message = "可以讲话 · 蓝牙直连 Mac" }
                         else { message = onlyLocal ? "可以讲话 · 满10秒自动结束" : "可以讲话 · 正在传送到Mac" }
                         trace("ready_for_speech", run: run)
                         WKInterfaceDevice.current().play(.start)
@@ -214,7 +215,7 @@ import AuMicCore
                     try await client?.check()
                     try Task.checkCancellation()
                     guard lifecycle.isCurrent(run) else { return }
-                    if (onlyLocal || bluetoothTest) && seconds >= 10 && state == .recording { beginFinishing(run: run) }
+                    if onlyLocal && seconds >= 10 && state == .recording { beginFinishing(run: run) }
                 }
                 try Task.checkCancellation()
                 guard lifecycle.isCurrent(run) else { return }
@@ -244,7 +245,7 @@ import AuMicCore
                 try? audio.setActive(false, options: .notifyOthersOnDeactivation)
                 guard move(to: .idle, run: run) else { return }
                 level = 0
-                if !bluetoothTest { message = onlyLocal ? String(format: "本地检查结束 · %.1f秒\n峰值 %.0f dB", seconds, peakDB) : "已完成 · Mac确认全部尾音" }
+                if !useBluetooth { message = onlyLocal ? String(format: "本地检查结束 · %.1f秒\n峰值 %.0f dB", seconds, peakDB) : "已完成 · Mac确认全部尾音" }
                 log.info("Completed capture: frames=\(chunker.totalFrames), peakDB=\(self.peakDB)")
                 trace("completed", run: run)
                 transport = nil; worker = nil

@@ -8,6 +8,7 @@ import Foundation
     private var stream: CBCharacteristic?
     private var failure: (any Error)?
     private var ready = false
+    private var connectionStage = "scan"
     private var complete = false
     private var pending = Data()
     private var encoder = BLEADPCM.Encoder()
@@ -29,7 +30,8 @@ import Foundation
             "submittedFrames": String(sentFrames),
             "acknowledgedFrames": String(acknowledgedFrames),
             "peakQueueFrames": String(peakQueueFrames),
-            "encodedBytes": String(encodedBytes)
+            "encodedBytes": String(encodedBytes),
+            "connectionStage": connectionStage
         ]
     }
     private(set) var stopToAckMS = 0
@@ -39,14 +41,18 @@ import Foundation
 
     func connect() async throws {
         central = CBCentralManager(delegate: self, queue: nil)
-        try await wait(for: .seconds(12), description: "找不到 Mac 的蓝牙接收端") { ready }
+        do {
+            try await wait(for: .seconds(12), description: "蓝牙准备超时") { ready }
+        } catch let error as ProtocolFailure where error.status == 504 {
+            throw ProtocolFailure(504, connectionStage == "scan" ? "找不到 Mac 的蓝牙接收端" : "Mac 未确认蓝牙录音请求")
+        }
     }
 
     func enqueue(_ data: Data) throws {
         guard data.count.isMultiple(of: 2) else { throw ProtocolFailure(400, "蓝牙 PCM 数据无效") }
         try check()
         let newFrames = data.count / 2
-        guard capturedFrames + newFrames <= BLEAudioWire.maxFrames else { throw ProtocolFailure(413, "蓝牙测试超过录音上限") }
+        guard capturedFrames + newFrames <= BLEAudioWire.maxFrames else { throw ProtocolFailure(413, "录音达到 WAV 文件大小上限") }
         guard queuedFrames + newFrames <= 48_000 else { throw ProtocolFailure(503, "蓝牙积压超过 3 秒") }
         capturedFrames += newFrames
         peakQueueFrames = max(peakQueueFrames, queuedFrames)
@@ -136,12 +142,14 @@ import Foundation
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
         central.stopScan()
+        connectionStage = "connect"
         self.peripheral = peripheral
         peripheral.delegate = self
         central.connect(peripheral)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        connectionStage = "discover"
         peripheral.discoverServices([service])
     }
 
@@ -170,26 +178,29 @@ import Foundation
             return
         }
         self.stream = stream
+        connectionStage = "subscribe"
         peripheral.setNotifyValue(true, for: status)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: (any Error)?) {
         if let error { failure = error; return }
         guard characteristic.isNotifying, let stream else { return }
+        connectionStage = "begin"
         peripheral.writeValue(BLEAudioWire.begin(token: LocalConfig.token), for: stream, type: .withResponse)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: (any Error)?) {
-        if let error { failure = error }
+        guard characteristic.uuid == stream?.uuid, connectionStage == "begin" else { return }
+        if let error { failure = error; return }
+        connectionStage = "ready"
+        ready = true
+        lastProgress = .now
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: (any Error)?) {
         if let error { failure = error; return }
         guard let data = characteristic.value, let packet = try? BLEAudioWire.read(data) else { return }
         switch packet.kind {
-        case .ready:
-            ready = true
-            lastProgress = .now
         case .progress, .complete:
             guard packet.value >= acknowledgedFrames, packet.value <= sentFrames else {
                 failure = ProtocolFailure(409, "蓝牙确认帧数无效")

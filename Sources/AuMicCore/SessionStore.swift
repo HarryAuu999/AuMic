@@ -106,7 +106,7 @@ public final class SessionStore {
             s.lastActivity = Date(); return ack(s)
         }
         guard sequence == s.receipts.count, start == s.snapshot.frames else { throw ProtocolFailure(409, "音频缺片或起始帧不连续") }
-        guard s.snapshot.frames + frames <= 16000 * 1800 else { throw ProtocolFailure(413, "单次最多30分钟") }
+        guard s.snapshot.frames + frames <= (Int(UInt32.max) - 36) / 2 else { throw ProtocolFailure(413, "录音达到 WAV 文件大小上限") }
         let chunk = PCMChunk(sequence: sequence, startFrame: start, data: body)
         try s.sink!.append(chunk)
         // Keep partial WAV playable after a crash, not just after a successful stop.
