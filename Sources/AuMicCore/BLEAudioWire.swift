@@ -9,7 +9,7 @@ public enum BLEAudioWire {
     public static let stream = "2247B2E6-6BD0-4F3E-AD3B-F5C33BD5CA27"
     public static let status = "FD447846-7BB5-49FD-9128-9406A04E224C"
     public static let headerSize = 5
-    public static let maxFrames = 16_000 * 15
+    public static let maxFrames = (Int(UInt32.max) - 36) / 2
     public static let ackInterval = 1_600
 
     public static func milliseconds(_ duration: Duration) -> Int {
@@ -18,7 +18,7 @@ public enum BLEAudioWire {
     }
 
     public static func service(token: String) -> String {
-        let hex = SHA256.hash(data: Data(("AuMic BLE discovery " + token).utf8))
+        let hex = SHA256.hash(data: Data(("AuMic BLE live v2 " + token).utf8))
             .prefix(16).map { String(format: "%02x", $0) }
         return [hex[0..<4], hex[4..<6], hex[6..<8], hex[8..<10], hex[10..<16]]
             .map { $0.joined() }.joined(separator: "-")

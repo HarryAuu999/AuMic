@@ -49,7 +49,7 @@
       ],
       "build-settings": {
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "12",
+        "CURRENT_PROJECT_VERSION": "17",
         "DEVELOPMENT_TEAM": "B5KFS8YR4Z",
         "INFOPLIST_KEY_CFBundleDisplayName": "AuMic",
         "IPHONEOS_DEPLOYMENT_TARGET": "26.6",
@@ -76,7 +76,7 @@
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "12",
+        "CURRENT_PROJECT_VERSION": "17",
         "DEVELOPMENT_TEAM": "B5KFS8YR4Z",
         "ENABLE_PREVIEWS": "YES",
         "GENERATE_INFOPLIST_FILE": "YES",

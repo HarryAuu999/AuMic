@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the real NWListener over TCP using synthetic PCM, never microphone data."""
-import hashlib, json, math, os, pathlib, socket, struct, subprocess, tempfile, time, urllib.error, urllib.request, uuid, wave
+import base64, hashlib, hmac, json, math, os, pathlib, secrets, socket, struct, subprocess, tempfile, time, urllib.error, urllib.request, uuid, wave
 root = pathlib.Path(__file__).resolve().parents[1]
-config = json.loads((root / '.local/config.json').read_text())
+config = {'host': '127.0.0.1', 'token': secrets.token_hex(32)}
 # Keep synthetic test recordings away from user's real acceptance recordings.
 with tempfile.TemporaryDirectory(prefix='aumic-network-') as directory:
     testroot = pathlib.Path(directory)
@@ -39,6 +39,11 @@ with tempfile.TemporaryDirectory(prefix='aumic-network-') as directory:
         else: raise AssertionError('server did not listen')
         assert req('/v1/sessions', {}, auth=False)[0] == 401
         results.append('health + unauthorized rejection')
+        challenge = str(uuid.uuid4()).upper()
+        status, health = req('/health', headers={'X-AuMic-Address-Challenge': challenge}, auth=False)
+        expected = hmac.digest(config['token'].encode(), f'AuMic Wi-Fi address v1:{challenge}'.encode(), 'sha256')
+        assert status == 200 and base64.b64decode(health['addressProof']) == expected
+        results.append('receiver proved address without receiving credentials')
         # Deliberately split header and body across arbitrary TCP boundaries.
         sock = socket.create_connection((config['host'], port), timeout=3)
         for part in [b'GET /he', b'alth HTTP/1.1\r\nHo', b'st: localhost\r\n', b'\r\n']:
@@ -66,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='aumic-network-') as directory:
             assert req(f'/v1/sessions/{sid}/stop', dict(finalSequence=seq+1, totalFrames=count))[0] == 409
             result = req(f'/v1/sessions/{sid}/stop', stop)
             assert result[0] == 200 and result[1]['complete']
-            assert req(f'/v1/sessions/{sid}/stop', stop) == result
+            assert req(f'/v1/sessions/{sid}/stop', stop, {'X-Wait-For-Playback': '1'}) == result
             assert chunk(sid, seq+1, b'\0\0', count)[0] == 409
             file = testroot / f'.local/recordings/{sid}.wav'
             with wave.open(str(file)) as wav:

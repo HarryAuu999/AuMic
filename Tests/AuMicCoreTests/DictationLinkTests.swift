@@ -18,11 +18,15 @@ struct DictationLinkTests {
         try link.start(id: "A")
         #expect(calls == 2)
         #expect(link.state == .ended)
-        #expect(throws: ProtocolFailure.self) { try link.start(id: "B") }
-        try link.arm(); try link.start(id: "B")
+        try link.start(id: "B")
+        try link.start(id: "B")
         link.failed(id: "A"); link.drained(id: "A")
         #expect(link.state == .requested)
         #expect(calls == 3)
+        link.uploaded(id: "B")
+        #expect(throws: ProtocolFailure.self) { try link.start(id: "C") }
+        link.drained(id: "B")
+        #expect(calls == 4)
     }
     @Test func ambiguousStartIsNeverRetried() throws {
         var calls = 0

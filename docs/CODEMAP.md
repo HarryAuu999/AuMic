@@ -4,7 +4,7 @@
 
 **日常局域网模式**：手表采集 PCM 音频，分片上传到 Mac。Mac 一边接收一边向 BlackHole 送音，Codex 从系统输入听写。开始和停止听写另由快捷键控制。排查“有录音但没有草稿”时，可以分别查看音频是否送到输入设备、快捷键是否发出。
 
-**蓝牙直连实验**：手表通过 BLE 发包，Mac 保存 WAV 和同名 JSON，供回放与帧数核对。此入口当前的验收终点是 Mac 文件。将 BLE 音频实时送入 Codex 是后续集成工作。
+**蓝牙直连**：手表通过 BLE 发送 ADPCM，Mac 解码后经 BLESessionSink 接入与 Wi-Fi 共用的 SessionStore、BlackHole 和听写联动。当前 0.4.7/build 14 源码已集成，真机闭环尚未验收；旧版十秒 WAV 成功证据不能替代新版听写验收。最新情况见 [STATUS](STATUS.md)，架构与下一步见[审查](reviews/ARCHITECTURE-2026-11-28.md)。
 
 | 要改或排查什么 | 从这里读 |
 |---|---|
