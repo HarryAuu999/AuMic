@@ -26,4 +26,3 @@
 
 - Mac 默认沿用 BlackHole 2ch，可在现有配置中指定输入与输出 UID。恢复记录保存当时选用的目标设备，后改配置仍能恢复同一段。回环设备需报告对应方向的虚拟流。
 - 开发 Universal 构建包含 Apple Silicon 和 Intel 两个切片。Developer ID 入口接受本地证书，签 Hardened Runtime 并校验签名后生成 ZIP。它与日用开发安装的暂存指针分开。正式 ZIP 须用发布环境证书构建，再按 Apple 流程提交公证、装订票据及验证 Gatekeeper。 [Apple 公证工作流](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
-
