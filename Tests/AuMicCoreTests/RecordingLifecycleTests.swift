@@ -11,6 +11,20 @@ import Testing
     }
 }
 struct RecordingLifecycleTests {
+    @Test func systemInterruptionOnlyAffectsActiveInput() throws {
+        var lifecycle = RecordingLifecycle()
+        #expect(!lifecycle.canInterruptInput)
+        let started = lifecycle.begin()
+        let run = try #require(started)
+        #expect(lifecycle.canInterruptInput)
+        #expect(lifecycle.move(to: .recording, run: run) == true)
+        #expect(lifecycle.canInterruptInput)
+        #expect(lifecycle.move(to: .finishing, run: run) == true)
+        #expect(!lifecycle.canInterruptInput)
+        lifecycle.fail()
+        #expect(!lifecycle.canInterruptInput)
+    }
+
     @Test @MainActor func failureDuringConversionCannotLeaveFinishing() async throws {
         let capture = SuspendedCapture()
         let started = capture.lifecycle.begin(); let id = try #require(started)
@@ -33,6 +47,29 @@ struct RecordingLifecycleTests {
         #expect(state.move(to: .recording, run: new) == true)
         #expect(state.move(to: .idle, run: old) == false); #expect(state.move(to: .finishing, run: old) == false)
         #expect(state.phase == .recording); #expect(state.isCurrent(new))
+    }
+    @Test(arguments: [false, true]) func interruptedActivationKeepsTheNextRunOutUntilCleanup(failed: Bool) throws {
+        var state = RecordingLifecycle()
+        let first = state.begin()
+        let old = try #require(first)
+        let began = state.beginAudioActivation(run: old)
+        #expect(began)
+        if failed { state.fail() }
+        else { state.cancel() }
+        let triedTooSoon = state.begin()
+        #expect(triedTooSoon == nil)
+        let shouldDeactivate = state.endAudioActivation(run: old)
+        #expect(shouldDeactivate)
+        let restart = state.begin()
+        let new = try #require(restart)
+        let newActivation = state.beginAudioActivation(run: new)
+        #expect(newActivation)
+        let staleCompletion = state.endAudioActivation(run: old)
+        #expect(!staleCompletion && state.isActivatingAudio)
+        let currentCompletion = state.endAudioActivation(run: new)
+        #expect(!currentCompletion && !state.isActivatingAudio)
+        let recording = state.move(to: .recording, run: new)
+        #expect(recording)
     }
     @Test func completedLocalCheckReturnsIdleAndAllowsRepeat() throws {
         var state = RecordingLifecycle()

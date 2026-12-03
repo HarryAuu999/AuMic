@@ -13,7 +13,7 @@ token=secrets.token_hex(32)
 (local/'config.json').write_text(json.dumps(dict(host='127.0.0.1',port=port,token=token)))
 (local/'output-device.txt').write_text('BlackHole2ch_UID\n')
 log=(folder/'receiver.log').open('w');env={**os.environ,'AUMIC_ROOT':str(folder)}
-server=subprocess.Popen([str(root/'.local/build/debug/AuMicReceiver'),'--headless'],env=env,stdout=log,stderr=log)
+server=subprocess.Popen([str(root/'.local/build/debug/AuMicReceiver'),'--headless','--save-diagnostics'],env=env,stdout=log,stderr=log)
 capture=None
 base=f'http://127.0.0.1:{port}'
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))

@@ -15,23 +15,37 @@ public struct UploadProgress: Sendable {
     public let rttMS: Double
 }
 public actor WatchTransport {
+    private static let playbackTimeout = ProtocolFailure(504, "Mac 未在停录截止前播完尾音")
     private var base: URL
     private let fallback: URL?
     private let token: String
     private let session: URLSession
     private var sessionID: String?
+    private var creationKey: String?
     private var pending: [PCMChunk] = []
     private var budget = QueueBudget()
     private var pump: Task<Void, Never>?
     private var failure: (any Error)?
+    private var abortRequested = false
     private var acknowledged = -1
     private var acknowledgedFrames = 0
+    private var firstUploadAttempts = 0
+    private var firstUploadErrorCode: Int?
+    public var uploadDiagnostics: [String: String] {
+        var details = ["firstUploadAttempts": String(firstUploadAttempts),
+                       "acknowledgedFrames": String(acknowledgedFrames), "queuedFrames": String(budget.frames),
+                       "usedFallbackAddress": String(fallback == base)]
+        if let firstUploadErrorCode { details["firstUploadErrorCode"] = String(firstUploadErrorCode) }
+        if let sessionID { details["receiverSessionID"] = sessionID }
+        return details
+    }
     private let progress: @Sendable (UploadProgress) -> Void
     public init(base: URL, token: String, fallback: URL? = nil, configuration: URLSessionConfiguration? = nil,
                 progress: @escaping @Sendable (UploadProgress) -> Void) {
         self.base = base; self.fallback = fallback; self.token = token; self.progress = progress
         let config = configuration ?? URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 2; config.timeoutIntervalForResource = 3
+        config.timeoutIntervalForRequest = Double(CaptureLimits.httpRequestSeconds)
+        config.timeoutIntervalForResource = Double(CaptureLimits.httpResourceSeconds)
         config.waitsForConnectivity = false; config.httpMaximumConnectionsPerHost = 1
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: config, delegate: ReceiverSessionDelegate(), delegateQueue: nil)
@@ -60,19 +74,19 @@ public actor WatchTransport {
         }
         throw ProtocolFailure(503, "Wi-Fi 连不上 Mac，请确认手表能访问 Mac 的局域网")
     }
-    private func validateHealth(at address: URL, challenge: UUID? = nil) async throws {
+    private func validateHealth(at address: URL, challenge: UUID? = nil, timeout: TimeInterval? = nil) async throws {
         let headers = challenge.map { [Health.addressChallengeHeader: $0.uuidString] } ?? [:]
         let data = try await request(path: "health", method: "GET", data: nil, headers: headers, retry: false,
-                                     at: address, authorized: false)
+                                     at: address, authorized: false, timeout: timeout)
         let health = try JSONDecoder().decode(Health.self, from: data)
         guard health.protocolVersion == 1, health.available else { throw ProtocolFailure(503, "接收端协议不匹配或未就绪") }
         if let challenge, !health.confirmsAddress(challenge, token: token) {
             throw ProtocolFailure(403, "备用地址不是已配置的 AuMic 接收端")
         }
     }
-    private func recognizesFallback(_ address: URL) async -> Bool {
+    private func recognizesFallback(_ address: URL, timeout: TimeInterval? = nil) async -> Bool {
         do {
-            try await validateHealth(at: address, challenge: UUID())
+            try await validateHealth(at: address, challenge: UUID(), timeout: timeout)
             return true
         } catch { return false }
     }
@@ -80,14 +94,24 @@ public actor WatchTransport {
         [.timedOut, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet]
             .contains(error.code)
     }
-    public func create() async throws {
+    @discardableResult public func create() async throws -> String {
+        try check()
         let key = UUID().uuidString
+        creationKey = key
         let data = try await request(path: "v1/sessions", data: JSONEncoder().encode(AudioSpec()), headers: ["Idempotency-Key": key])
-        sessionID = try JSONDecoder().decode(SessionCreated.self, from: data).sessionID
+        try check()
+        try Task.checkCancellation()
+        let id = try JSONDecoder().decode(SessionCreated.self, from: data).sessionID
+        sessionID = id
+        return id
     }
     public func enqueue(_ chunk: PCMChunk) throws {
         if let failure { throw failure }
-        try budget.reserve(chunk.frames)
+        do { try budget.reserve(chunk.frames) }
+        catch {
+            let reason = acknowledgedFrames == 0 ? "Mac 尚未确认首片音频" : "Mac 的音频回执未能跟上采集"
+            throw ProtocolFailure(503, "Wi-Fi 上传积压超过3秒：\(reason)")
+        }
         pending.append(chunk)
         if pump == nil { pump = Task { await self.sendPending() } }
     }
@@ -100,7 +124,7 @@ public actor WatchTransport {
                 let response = try await request(path: "v1/sessions/\(sessionID)/chunks/\(chunk.sequence)", data: chunk.data, headers: [
                     "Content-Type": "application/octet-stream", "X-Start-Frame": "\(chunk.startFrame)",
                     "X-Frame-Count": "\(chunk.frames)", "X-Queue-Frames": "\(budget.frames)"
-                ])
+                ], firstAudio: chunk.sequence == 0)
                 try Task.checkCancellation()
                 if let failure { throw failure }
                 let ack = try JSONDecoder().decode(Acknowledgement.self, from: response)
@@ -113,37 +137,65 @@ public actor WatchTransport {
         pump = nil
     }
     public func check() throws { if let failure { throw failure } }
-    public func finish(finalSequence: Int, totalFrames: Int) async throws {
+    public func finish(finalSequence: Int, totalFrames: Int, deadline: ContinuousClock.Instant? = nil) async throws {
+        let clock = ContinuousClock()
+        let stopBy = deadline ?? clock.now.advanced(by: .seconds(CaptureLimits.finishingSeconds))
+        guard clock.now < stopBy else { throw Self.playbackTimeout }
         while let pump { await pump.value }
         if let failure { throw failure }
         guard let sessionID, acknowledged == finalSequence, acknowledgedFrames == totalFrames else { throw ProtocolFailure(409, "音频尚未全部确认") }
         let path = "v1/sessions/\(sessionID)/stop"
         let body = try JSONEncoder().encode(StopRequest(finalSequence: finalSequence, totalFrames: totalFrames))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
         while true {
             try check()
-            let data = try await request(path: path, data: body, headers: ["X-Wait-For-Playback": "1"])
+            let data = try await request(path: path, data: body, headers: ["X-Wait-For-Playback": "1"], deadline: stopBy)
+            guard clock.now < stopBy else { throw Self.playbackTimeout }
             let ack = try JSONDecoder().decode(Acknowledgement.self, from: data)
             guard ack.ack == finalSequence, ack.totalFrames == totalFrames else {
                 throw ProtocolFailure(409, "停止确认的音频帧数不符")
             }
             if ack.complete { break }
-            guard .now < deadline else { throw ProtocolFailure(504, "Mac 尚未播完尾音") }
-            try await Task.sleep(for: .milliseconds(200))
+            try await clock.sleep(until: min(stopBy, clock.now.advanced(by: .milliseconds(200))))
         }
         session.finishTasksAndInvalidate()
     }
     public func cancel() { failure = CancellationError(); pump?.cancel(); pending.removeAll(); session.invalidateAndCancel() }
+    public func abort() async {
+        guard !abortRequested else { return }
+        abortRequested = true
+        failure = CancellationError()
+        pump?.cancel()
+        pending.removeAll()
+        defer { session.invalidateAndCancel() }
+        if let creationKey {
+            _ = try? await request(path: "v1/sessions/abort", data: nil,
+                                   headers: ["Idempotency-Key": creationKey], retry: false)
+        }
+    }
     private func request(path: String, method: String = "POST", data: Data?, headers: [String: String] = [:],
-                         retry: Bool = true, at address: URL? = nil, authorized: Bool = true) async throws -> Data {
+                         retry: Bool = true, at address: URL? = nil, authorized: Bool = true,
+                         deadline: ContinuousClock.Instant? = nil, timeout: TimeInterval? = nil, firstAudio: Bool = false) async throws -> Data {
         var request = URLRequest(url: (address ?? base).appendingPathComponent(path))
         request.httpMethod = method; request.httpBody = data
         if authorized { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-        // A single serial request, <= 2 attempts, <= ~6s. Queue includes the in-flight chunk.
+        // Keep the first packet idempotent and leave time for recovery within the three-second audio budget.
         for attempt in 0..<(retry ? 2 : 1) {
             try Task.checkCancellation()
+            if firstAudio {
+                firstUploadAttempts += 1
+                request.timeoutInterval = attempt == 0 ? 1 : Double(CaptureLimits.httpRequestSeconds)
+            } else if let timeout {
+                request.timeoutInterval = timeout
+            }
+            if let deadline {
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard remaining > .zero else { throw Self.playbackTimeout }
+                let time = remaining.components
+                request.timeoutInterval = min(Double(CaptureLimits.httpRequestSeconds),
+                                              Double(time.seconds) + Double(time.attoseconds) / 1e18)
+            }
             do {
                 let (body, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else { throw ProtocolFailure(502, "没有HTTP响应") }
@@ -153,7 +205,19 @@ public actor WatchTransport {
                 }
                 return body
             } catch {
+                if !Task.isCancelled, let deadline, ContinuousClock.now >= deadline { throw Self.playbackTimeout }
                 if error is ProtocolFailure || attempt == (retry ? 1 : 0) || Task.isCancelled { throw error }
+                if firstAudio, let networkError = error as? URLError {
+                    firstUploadErrorCode = networkError.errorCode
+                    if Self.isReachabilityError(networkError), let fallback, fallback != base,
+                       await recognizesFallback(fallback, timeout: 0.6) {
+                        try Task.checkCancellation()
+                        try check()
+                        base = fallback
+                        request.url = fallback.appendingPathComponent(path)
+                        continue
+                    }
+                }
                 try await Task.sleep(for: .milliseconds(150))
             }
         }

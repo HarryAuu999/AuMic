@@ -3,6 +3,55 @@ import Testing
 @testable import AuMicCore
 
 struct DictationLinkTests {
+    @Test func shortRecordingWaitsForStartResultAndDoesNotRepeatStop() throws {
+        let link = DictationLink(toggle: {})
+        try link.arm()
+        #expect(try link.requestStart(id: "short"))
+        #expect(try !link.requestStart(id: "short"))
+        link.uploaded(id: "short")
+        #expect(!link.requestStop(id: "short"))
+        link.didStart(id: "old")
+        #expect(link.state == .starting)
+        link.didStart(id: "short")
+        #expect(link.state == .draining)
+        #expect(link.requestStop(id: "short"))
+        #expect(!link.requestStop(id: "short"))
+        #expect(link.state == .stopping)
+        link.didStop(id: "short")
+        #expect(link.state == .ended)
+    }
+
+    @Test func lateStartResultAfterCancelCannotReopenRecording() throws {
+        let link = DictationLink(toggle: {})
+        try link.arm()
+        #expect(try link.requestStart(id: "cancelled"))
+        link.failed(id: "cancelled")
+        link.didStart(id: "cancelled")
+        link.uploaded(id: "cancelled")
+        #expect(!link.requestStop(id: "cancelled"))
+        #expect(link.state == .uncertain)
+        try link.arm()
+        #expect(try link.requestStart(id: "new"))
+        link.didStart(id: "cancelled")
+        #expect(link.state == .starting)
+    }
+
+    @Test func stoppingUsesItsOwnActionAfterInputChanges() throws {
+        var correctInput = true
+        var stopped = 0
+        let link = DictationLink(start: {
+            guard correctInput else { throw ProtocolFailure(409, "input changed") }
+        }, stop: { stopped += 1 })
+        try link.arm()
+        try link.start(id: "A")
+        correctInput = false
+        link.uploaded(id: "A")
+        link.drained(id: "A")
+        link.drained(id: "A")
+        #expect(stopped == 1)
+        #expect(link.state == .ended)
+        #expect(throws: ProtocolFailure.self) { try link.start(id: "B") }
+    }
     @Test func optInDuplicateAndTailOrdering() throws {
         var calls = 0
         let link = DictationLink { calls += 1 }

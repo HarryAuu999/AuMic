@@ -1,75 +1,105 @@
 import SwiftUI
 import AppKit
 import AuMicCore
+import Combine
+import ServiceManagement
 
-struct LocalSettings: Codable { let host: String; let port: UInt16; let token: String }
+struct LocalSettings: Codable {
+    let host: String
+    let port: UInt16
+    let token: String
+    let inputDeviceUID: String?
+    let outputDeviceUID: String?
+}
+enum ReceiverData {
+    static let saveDiagnosticsKey = "SaveRecordingDiagnostics"
+    static var directory: URL {
+        if let root = ProcessInfo.processInfo.environment["AUMIC_ROOT"] ?? Bundle.main.object(forInfoDictionaryKey: "AuMicRoot") as? String {
+            return URL(fileURLWithPath: root).appendingPathComponent(".local")
+        }
+        if Bundle.main.bundleIdentifier == "com.harry.aumic.mac" {
+            return URL.applicationSupportDirectory.appendingPathComponent("AuMic", isDirectory: true)
+        }
+        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".local")
+    }
+}
 @MainActor final class ReceiverModel: ObservableObject {
-    @Published var message = "准备接收程序…"
-    @Published var sessions: [SessionSnapshot] = []
-    @Published var address = ""
-    @Published var playback: [PlaybackSnapshot] = []
-    @Published var outputUID: String?
-    @Published var route = "正在检查输入…"
-    @Published var prepared = false
-    @Published var pending = false
-    @Published var online = false
-    @Published var inputUID = "未知"
-    @Published var linkState = "disabled"
-    @Published var feedback = ""
-    let root: URL
+    @Published private(set) var snapshot = ReceiverSnapshot()
+    private(set) var address = ""
+    private let dataDirectory: URL
     private var server: HTTPServer?
     private let startupRecovery: InputMode
-    static var configuredRoot: URL {
-        URL(fileURLWithPath: ProcessInfo.processInfo.environment["AUMIC_ROOT"] ?? (Bundle.main.object(forInfoDictionaryKey: "AuMicRoot") as? String) ?? FileManager.default.currentDirectoryPath)
+    private var sleepObservation: AnyCancellable?
+    nonisolated static func recoveryJournal(in directory: URL) -> URL {
+        directory.appendingPathComponent("input-recovery.json")
     }
-    static func recoveryJournal(in root: URL) -> URL {
-        root.appendingPathComponent(".local/input-recovery.json")
+    static func canQuit(in directory: URL) -> Bool {
+        !FileManager.default.fileExists(atPath: recoveryJournal(in: directory).path)
     }
-    static func canQuit(in root: URL) -> Bool {
-        !FileManager.default.fileExists(atPath: recoveryJournal(in: root).path)
-    }
-    init(root: URL = ReceiverModel.configuredRoot,
+    init(dataDirectory: URL = ReceiverData.directory,
          current: @escaping () throws -> String = InputDevices.current,
          select: @escaping (String) throws -> Void = InputDevices.select) {
-        self.root = root
-        startupRecovery = InputMode(journal: Self.recoveryJournal(in: root), target: InputDevices.inputUID,
+        self.dataDirectory = dataDirectory
+        startupRecovery = InputMode(journal: Self.recoveryJournal(in: dataDirectory), target: InputDevices.inputUID,
                                     current: current, select: select)
-        pending = startupRecovery.pending
-        if pending { route = "先在 Codex 停止听写，再恢复原麦克风。" }
+        if startupRecovery.pending { restoreSavedInput() }
         do {
-            let settings = try JSONDecoder().decode(LocalSettings.self, from: Data(contentsOf: root.appendingPathComponent(".local/config.json")))
+            let settings = try JSONDecoder().decode(LocalSettings.self, from: Data(contentsOf: dataDirectory.appendingPathComponent("config.json")))
+            guard settings.inputDeviceUID?.isEmpty != true, settings.outputDeviceUID?.isEmpty != true else {
+                throw ProtocolFailure(400, "虚拟音频设备标识不能为空")
+            }
             address = "http://\(settings.host):\(settings.port)"
-            outputUID = InputDevices.sendUID
-            server = try HTTPServer(host: settings.host, port: settings.port, token: settings.token, directory: root.appendingPathComponent(".local/recordings"), outputUID: outputUID, managed: true, modeUpdate: { [weak self] text, prepared, pending, online, uid, linkState, feedback in
-                Task { @MainActor in self?.route = text; self?.prepared = prepared; self?.pending = pending
-                    self?.online = online; self?.inputUID = uid; self?.linkState = linkState; self?.feedback = feedback
-                }
-            }) { [weak self] message, sessions, playback in
-                Task { @MainActor [weak self] in
-                    if !message.isEmpty { self?.message = message }; self?.sessions = sessions; self?.playback = playback
+            server = try HTTPServer(host: settings.host, port: settings.port, token: settings.token,
+                                    directory: dataDirectory.appendingPathComponent("recordings"),
+                                    outputUID: settings.outputDeviceUID ?? InputDevices.sendUID, managed: true,
+                                    saveDiagnostics: UserDefaults.standard.bool(forKey: ReceiverData.saveDiagnosticsKey),
+                                    settings: .saved(in: .standard),
+                                    inputUID: settings.inputDeviceUID ?? InputDevices.inputUID) { [weak self] update in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    var next = update
+                    if next.message.isEmpty { next.message = self.snapshot.message }
+                    self.snapshot = next
                 }
             }
-            server?.start()
-        } catch { if !pending { route = "接收端未启动" }; message = "启动失败：\(error.localizedDescription)。请运行“启动 AuMic.command”。" }
+            if let server {
+                server.start()
+                sleepObservation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
+                    .sink { [weak server] _ in server?.interruptForSleep() }
+            }
+        } catch {
+            if !snapshot.pending { snapshot.route = "接收端未启动" }
+            snapshot.message = "启动失败：\(error.localizedDescription)。请检查 AuMic 的安装和配置。"
+        }
     }
-    func prepare(_ option: String, linkDictation: Bool, bringForward: Bool) { server?.prepare(option: option, linkDictation: linkDictation, bringForward: bringForward) }
+    func configureDictation(_ settings: ReceiverDictationSettings) { server?.configureDictation(settings) }
+    func prepareManualInput() { server?.prepareManualInput() }
+    func setSaveDiagnostics(_ enabled: Bool) { server?.setSaveDiagnostics(enabled) }
     func exitMode() {
         if let server { server.exitMode(); return }
         // With no server there can be no active capture or playback to drain.
+        restoreSavedInput()
+    }
+    private func restoreSavedInput() {
+        var next = snapshot
         do {
             try startupRecovery.restore()
-            route = "已停用手表麦克风"
+            next.route = "已停用手表麦克风"
         } catch {
-            route = "恢复输入失败：" + error.localizedDescription
+            next.route = "恢复输入失败：" + error.localizedDescription
         }
-        pending = startupRecovery.pending
+        next.pending = startupRecovery.pending
+        next.needsRecovery = next.pending
+        snapshot = next
     }
-    func reveal() { NSWorkspace.shared.open(root.appendingPathComponent(".local/recordings")) }
+    func reveal() { NSWorkspace.shared.open(dataDirectory.appendingPathComponent("recordings")) }
     func play(_ s: SessionSnapshot) { NSWorkspace.shared.open(URL(fileURLWithPath: s.file)) }
 }
 @MainActor final class ReceiverQuitDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !ReceiverModel.canQuit(in: ReceiverModel.configuredRoot) else { return .terminateNow }
+        guard !ReceiverModel.canQuit(in: ReceiverData.directory) else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "先恢复原麦克风"
         alert.informativeText = "请先结束手表录音和 Codex 听写，再点“恢复原麦克风”。"
@@ -79,45 +109,62 @@ struct LocalSettings: Codable { let host: String; let port: UInt16; let token: S
     }
 }
 struct AuMicReceiverApp: App {
+    @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(ReceiverQuitDelegate.self) private var quitDelegate
-    @AppStorage("P1Shortcut") private var option = "⇧⌘D"
-    @State private var bringForward = false
-    @State private var linkDictation = true
+    @AppStorage(ReceiverDictationSettings.shortcutKey) private var option = "⇧⌘D"
+    @AppStorage(ReceiverData.saveDiagnosticsKey) private var saveDiagnostics = false
+    @AppStorage(ReceiverDictationSettings.bringForwardKey) private var bringForward = false
+    @AppStorage(ReceiverDictationSettings.automaticKey) private var linkDictation = true
     @State private var confirmExit = false
     @StateObject private var model = ReceiverModel()
     @State private var settingsOpen = false
     @State private var detailsOpen = false
-    private var receivingAudio: Bool { model.sessions.contains { $0.state == "receiving" } }
-    private var playingTail: Bool { model.playback.contains { $0.state == "draining" } }
-    private var canRearm: Bool {
-        model.prepared && linkDictation && model.linkState == "uncertain"
+    @State private var loginStatus = SMAppService.mainApp.status
+    @State private var loginError: String?
+    private var receivingAudio: Bool { model.snapshot.recordings.contains { $0.session.state == "receiving" } }
+    private var playingTail: Bool { model.snapshot.recordings.contains { $0.playback?.state == "draining" } }
+    private var dictationSettings: ReceiverDictationSettings {
+        ReceiverDictationSettings(automatic: linkDictation, shortcut: option, bringForward: bringForward)
+    }
+    private var automatic: Bool { model.snapshot.automatic }
+    private var settingsLocked: Bool { model.snapshot.busy || model.snapshot.pending }
+    private var inputName: String {
+        switch model.snapshot.inputUID {
+        case InputDevices.inputUID: "BlackHole 2ch"
+        case "BuiltInMicrophoneDevice": "Mac 内置麦克风"
+        default: model.snapshot.inputUID
+        }
+    }
+    private var canEnterMode: Bool {
+        model.snapshot.online && !model.snapshot.busy && !model.snapshot.pending
     }
     private var title: String {
-        if model.pending && !model.prepared { return "需要恢复原麦克风" }
-        guard model.online else { return "接收端未就绪" }
-        guard model.prepared else { return "手表麦克风未启用" }
+        if model.snapshot.needsRecovery, !model.snapshot.busy { return "需要恢复原麦克风" }
+        guard model.snapshot.online else { return "接收端未就绪" }
+        guard model.snapshot.prepared else { return "手表收音模式已关闭" }
         if receivingAudio { return "正在接收手表声音" }
         if playingTail { return "正在播完尾音" }
-        if model.linkState == "uncertain" { return "请确认 Codex 听写状态" }
-        if model.linkState == "ended" { return "音频已全部送出" }
-        return "手表麦克风已启用"
+        if model.snapshot.linkState == .stopping { return "正在结束听写" }
+        return automatic ? "等待手表开始" : "手表收音模式已开启"
     }
     private var hint: String {
-        if !model.feedback.isEmpty { return model.feedback }
-        if model.pending && !model.prepared { return model.route }
-        if !model.online { return model.message }
-        if !model.prepared { return "启用后，Mac 会用手表的声音作为麦克风输入。" }
+        if !model.snapshot.feedback.isEmpty { return model.snapshot.feedback }
+        if model.snapshot.needsRecovery, !model.snapshot.busy {
+            return "请确认 Codex 听写已停止，再恢复原麦克风。"
+        }
+        if !model.snapshot.online { return model.snapshot.message }
+        if !model.snapshot.prepared { return "进入后，可用手表麦克风录音。" }
         if receivingAudio { return "说完后，先在手表点「停止采集」。" }
-        if playingTail { return "等最后一段声音送完，再结束 Codex 听写。" }
-        if canRearm { return "如需再用手表控制听写，请先确认 Codex 听写已停止。" }
-        if linkDictation {
-            return bringForward ? "打开要听写的 Codex 对话，在手表点开始。看到 Codex 听写波形后再讲话。"
-                : "点回 Codex 草稿框，在手表点开始。看到 Codex 听写波形后再讲话。"
+        if playingTail { return automatic ? "尾音播完后会自动结束听写。" : "等尾音播完，再在 Codex 停止听写。" }
+        if model.snapshot.linkState == .stopping { return "正在等待 Codex 停止，请稍候。" }
+        if automatic {
+            return bringForward ? "打开要听写的 Codex 草稿，确认听写关闭，然后在手表点开始。"
+                : "将要听写的 Codex 草稿放在前台，确认听写关闭，然后在手表点开始。"
         }
         return "先点 Codex 麦克风，再在手表开始。手表停止后，等尾音播完再到 Codex 点停止。"
     }
     var body: some Scene {
-        WindowGroup("AuMic") {
+        Window("AuMic", id: "receiver") {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 20) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -125,76 +172,98 @@ struct AuMicReceiverApp: App {
                         Text(title).font(.system(size: 34, weight: .bold))
                         Text(hint).foregroundStyle(.secondary)
                         HStack {
-                            if !model.pending || canRearm {
-                                Button(canRearm ? "已停止，重新启用自动听写" : "使用手表麦克风") {
-                                    model.prepare(option, linkDictation: linkDictation, bringForward: bringForward)
-                                }
+                            if !model.snapshot.prepared && !model.snapshot.pending {
+                                Button("进入手表收音模式", action: model.prepareManualInput)
                                 .buttonStyle(.borderedProminent)
-                                .disabled(!model.online || receivingAudio || playingTail)
+                                .disabled(!canEnterMode)
                             }
-                            if model.pending {
-                                Button("恢复原麦克风") { confirmExit = true }
-                                    .disabled(receivingAudio || playingTail)
+                            if model.snapshot.pending && !model.snapshot.busy {
+                                Button("恢复原麦克风", action: restoreOriginalInput)
                             }
                         }
                     }
                     Spacer()
                     Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 104, height: 104)
                 }.padding(24).background(Color(red: 0.54, green: 0.68, blue: 0.76).opacity(0.15), in: RoundedRectangle(cornerRadius: 14))
-                LabeledContent("Mac 当前输入", value: model.inputUID == InputDevices.inputUID ? "BlackHole 2ch" : model.inputUID == "BuiltInMicrophoneDevice" ? "Mac 内置麦克风" : model.inputUID)
+                LabeledContent("Mac 当前输入", value: inputName)
                 Divider()
-                LabeledContent("Codex 听写", value: linkDictation ? "由手表开始和停止" : "在 Codex 手动开始和停止")
+                LabeledContent("Codex 听写", value: automatic ? "由手表开始和停止" : "在 Codex 手动开始和停止")
                 Divider()
                 HStack {
-                    Text(model.online ? "Mac 接收服务已启动" : "Mac 接收服务未启动").foregroundStyle(.secondary)
+                    Text(model.snapshot.online ? "Mac 接收服务已启动" : "Mac 接收服务未启动").foregroundStyle(.secondary)
                     Spacer()
                     Button(detailsOpen ? "收起详情" : "连接与录音详情") { detailsOpen.toggle() }
                 }
                 if detailsOpen {
-                Text(model.route).foregroundStyle(.secondary)
+                Text(model.snapshot.route).foregroundStyle(.secondary)
                 Text(model.address).textSelection(.enabled)
-                Text(model.message).foregroundStyle(.secondary)
-                Text("可信局域网 HTTP 测试版 · 音频未加密，请只说测试句。\nWatch 点“测试连接”后，此处应显示健康检查；这不代表真机录音已验收。")
+                Text(model.snapshot.message).foregroundStyle(.secondary)
+                Text("可信局域网 HTTP 测试版 · 音频未加密，请只说测试句。")
                     .font(.callout)
-                HStack { Text("收到 \(model.sessions.reduce(0) { $0 + $1.chunks }) 片音频"); Spacer(); Button("打开录音文件夹", action: model.reveal) }
-                List(model.sessions.reversed(), id: \.sessionID) { session in
+                HStack {
+                    Text("接收记录")
+                    Spacer()
+                    Button("打开录音文件夹", action: model.reveal)
+                }
+                List(model.snapshot.recordings.reversed()) { recording in
+                    let session = recording.session
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
                             Text(session.state == "complete" ? "已完成" : session.state == "failed" ? "失败 · 部分音频" : "持续接收中")
                                 .foregroundStyle(session.state == "failed" ? .red : .primary)
                             Text(String(format: "%.2f秒 · %d片 · %d帧", Double(session.frames) / 16000, session.chunks, session.frames))
                             Spacer()
-                            if session.state != "receiving" { Button("回放") { model.play(session) } }
+                            if session.state != "receiving", !session.file.isEmpty {
+                                Button("回放") { model.play(session) }
+                            }
                         }
-                        if let output = model.playback.first(where: { $0.sessionID == session.sessionID }) {
+                        if let output = recording.playback {
                             Text(output.state == "drained" ? "尾音已播完" : output.state == "failed" ? "实时输出失败：\(output.error ?? "未知错误")" : output.state == "draining" ? "上传已完成 · 正在播放尾音" : output.state == "buffering" ? "输出准备中" : "正在送往系统输入")
                                 .foregroundStyle(output.state == "failed" ? .red : .secondary)
                             Text(String(format: "已播 %.2f秒 · 播放排队峰值 %.2f秒 · 欠载 %d次", Double(output.playedFrames) / 16000, Double(output.queueHighWaterFrames) / 16000, output.underrunEpisodes)).font(.caption)
                         }
                         Text(session.sessionID.prefix(8)).font(.caption.monospaced())
-                        Text(String(format: "建会话至首片 %.0fms · 最大接收间隔 %.0fms · 最大排队 %.2fs", session.firstChunkWaitMS ?? 0, session.maxGapMS, Double(session.queueHighWaterFrames) / 16000)).font(.caption)
+                        Text(String(format: "建会话至首块 %.0fms · 最大接收间隔 %.0fms", session.firstChunkWaitMS ?? 0, session.maxGapMS)).font(.caption)
+                        if let peak = recording.bluetooth?.watchPeakQueueFrames {
+                            Text(String(format: "蓝牙发送积压峰值 %.0fms", Double(peak) * 1000 / Double(CaptureLimits.sampleRate))).font(.caption)
+                        } else if session.transport == .wifi {
+                            Text(String(format: "Wi-Fi 上传积压峰值 %.0fms", Double(session.queueHighWaterFrames) * 1000 / Double(CaptureLimits.sampleRate))).font(.caption)
+                        }
                         if let error = session.error { Text(error).foregroundStyle(.red) }
                     }.padding(.vertical, 4)
                 }
                 }
             }.padding(24).frame(minWidth: 620, minHeight: detailsOpen ? 700 : 340)
+            .onChange(of: saveDiagnostics) { _, enabled in model.setSaveDiagnostics(enabled) }
+            .onChange(of: dictationSettings) { _, settings in model.configureDictation(settings) }
             .toolbar { Button("设置") { settingsOpen = true } }
             .sheet(isPresented: $settingsOpen) {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("设置").font(.title2.bold())
-                    Toggle("由手表自动控制 Codex 听写（实验）", isOn: $linkDictation)
-                        .disabled(model.prepared)
+                    Toggle("由手表自动控制 Codex 听写", isOn: $linkDictation)
+                        .disabled(settingsLocked)
                     if linkDictation {
-                        Text("自动控制依赖 Codex 的听写快捷键。请观察 Codex 是否开始听写。")
+                        Text("在手表收音模式中，手表开始和停止采集时会控制 Codex 听写。")
                             .font(.callout).foregroundStyle(.secondary)
-                        Toggle("手表开始时切回 Codex", isOn: $bringForward).disabled(model.prepared)
+                        Toggle("手表开始时切回 Codex", isOn: $bringForward).disabled(settingsLocked)
                         Picker("Codex 听写快捷键", selection: $option) {
                             ForEach(["⇧⌘D", "⌃⌥D"], id: \.self) { Text($0) }
-                        }.disabled(model.prepared)
+                        }.disabled(settingsLocked)
                         Button("授权发送听写快捷键…") { DictationShortcut.requestPermission() }
                     }
+                    Toggle("保存录音和诊断日志", isOn: $saveDiagnostics)
+                        .help("开启后开始的录音会保存在此 Mac 上。")
+                    Toggle("登录时启动 AuMic", isOn: Binding(
+                        get: { loginStatus == .enabled || loginStatus == .requiresApproval },
+                        set: setLaunchAtLogin
+                    ))
+                    if loginStatus == .requiresApproval {
+                        Button("在系统设置中允许登录启动") { SMAppService.openSystemSettingsLoginItems() }
+                    }
+                    if let loginError { Text(loginError).foregroundStyle(.red) }
                     Button("完成") { settingsOpen = false }
                 }.padding(24)
+                    .onAppear { loginStatus = SMAppService.mainApp.status }
             }
             .alert("恢复原麦克风？", isPresented: $confirmExit) {
                 Button("恢复原麦克风") { model.exitMode() }
@@ -203,17 +272,88 @@ struct AuMicReceiverApp: App {
                 Text("如果 Codex 还在听写，请先停止。确认后，Mac 将切回使用手表前的输入。")
             }
         }
+        MenuBarExtra("AuMic", systemImage: "applewatch") {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("手表收音模式", isOn: Binding(
+                    get: { model.snapshot.prepared },
+                    set: { enabled in
+                        if enabled { model.prepareManualInput() }
+                        else { restoreOriginalInput() }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.snapshot.prepared
+                          ? model.snapshot.busy || model.snapshot.needsRecovery
+                          : !canEnterMode)
+
+                LabeledContent("Mac 当前输入", value: inputName)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                if model.snapshot.busy || !model.snapshot.online || !model.snapshot.feedback.isEmpty || model.snapshot.needsRecovery {
+                    Text(hint)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.snapshot.needsRecovery && !model.snapshot.busy {
+                    Button("恢复原麦克风…", action: restoreOriginalInput)
+                }
+
+                Divider()
+                HStack {
+                    Button("打开 AuMic", action: showReceiverWindow)
+                    Spacer()
+                    Button("退出 AuMic") { NSApplication.shared.terminate(nil) }
+                }
+                .controlSize(.small)
+            }
+            .padding(16)
+            .frame(width: 280)
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    private func showReceiverWindow() {
+        openWindow(id: "receiver")
+        NSApplication.shared.activate()
+    }
+
+    private func restoreOriginalInput() {
+        if model.snapshot.needsRecovery || !automatic {
+            showReceiverWindow()
+            confirmExit = true
+        } else {
+            model.exitMode()
+        }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled { try service.register() }
+            else { try service.unregister() }
+            loginError = nil
+        } catch {
+            loginError = error.localizedDescription
+        }
+        loginStatus = service.status
     }
 }
 
 @main enum Launcher {
     static func main() throws {
-        if CommandLine.arguments.contains("--headless") {
-            let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AUMIC_ROOT"] ?? (Bundle.main.object(forInfoDictionaryKey: "AuMicRoot") as? String) ?? FileManager.default.currentDirectoryPath)
-            let settings = try JSONDecoder().decode(LocalSettings.self, from: Data(contentsOf: root.appendingPathComponent(".local/config.json")))
-            let outputUID = try? String(contentsOf: root.appendingPathComponent(".local/output-device.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            let server = try HTTPServer(host: settings.host, port: settings.port, token: settings.token, directory: root.appendingPathComponent(".local/recordings"), outputUID: outputUID) { message, _, _ in
-                if !message.isEmpty { print(message) }
+        let arguments = CommandLine.arguments
+        if arguments.count == 3, arguments[1] == "--recover-input-on-exit", let generation = UUID(uuidString: arguments[2]) {
+            try InputRecoveryWatcher.runOnParentExit(generation: generation)
+        } else if arguments.contains("--headless") {
+            let directory = ReceiverData.directory
+            let settings = try JSONDecoder().decode(LocalSettings.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
+            let outputUID = try? String(contentsOf: directory.appendingPathComponent("output-device.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            let server = try HTTPServer(host: settings.host, port: settings.port, token: settings.token,
+                                        directory: directory.appendingPathComponent("recordings"), outputUID: outputUID,
+                                        saveDiagnostics: CommandLine.arguments.contains("--save-diagnostics")) { snapshot in
+                if !snapshot.message.isEmpty { print(snapshot.message) }
             }
             server.start()
             withExtendedLifetime(server) { dispatchMain() }

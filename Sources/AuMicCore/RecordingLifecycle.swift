@@ -9,12 +9,26 @@ public struct RecordingLifecycle: Sendable {
     }
     public private(set) var phase: Phase = .idle
     public private(set) var run: UUID?
+    private var audioActivationRun: UUID?
     public init() {}
+    public var canInterruptInput: Bool { phase == .connecting || phase == .recording }
+    public var isActivatingAudio: Bool { audioActivationRun != nil }
     public mutating func begin() -> UUID? {
-        guard phase == .idle || phase == .failed else { return nil }
+        guard !isActivatingAudio, phase == .idle || phase == .failed else { return nil }
         let id = UUID(); run = id; phase = .connecting; return id
     }
     public func isCurrent(_ id: UUID) -> Bool { run == id }
+    public mutating func beginAudioActivation(run id: UUID) -> Bool {
+        guard isCurrent(id), phase == .connecting, !isActivatingAudio else { return false }
+        audioActivationRun = id
+        return true
+    }
+    /// An activation that completed after cancellation must release the system audio session.
+    public mutating func endAudioActivation(run id: UUID) -> Bool {
+        guard audioActivationRun == id else { return false }
+        audioActivationRun = nil
+        return !isCurrent(id)
+    }
     @discardableResult public mutating func move(to next: Phase, run id: UUID) -> Bool {
         guard run == id else { return false }
         let allowed: Bool
@@ -37,4 +51,19 @@ public enum CaptureConfiguration {
                                        actualRate: Double, actualChannels: UInt32) -> Bool {
         !isRunning || expectedRate != actualRate || expectedChannels != actualChannels
     }
+}
+
+/// Shared limits preserve the PCM protocol and bound buffering and waits in each stage.
+public enum CaptureLimits {
+    public static let sampleRate = 16_000
+    public static let queuedAudioSeconds = 3
+    public static let queuedFrames = sampleRate * queuedAudioSeconds
+    public static let microphoneIdleSeconds = 3
+    public static let bluetoothHandshakeSeconds = 12
+    public static let bluetoothProgressSeconds = 4
+    public static let finishingSeconds = 8
+    public static let httpRequestSeconds = 2
+    public static let httpResourceSeconds = 3
+    public static let httpReceiveSeconds = 5
+    public static let receiverIdleSeconds = 10
 }

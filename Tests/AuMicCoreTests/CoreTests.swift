@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import Testing
 @testable import AuMicCore
 
@@ -41,11 +42,24 @@ private func request(_ body: Data = Data()) -> Data {
     #expect(chunks.reduce(Data()) { $0 + $1.data } == pcm)
     #expect(chunker.totalFrames == 19200); #expect(chunker.finalSequence == 2)
 }
+@Test func shorterWiFiChunksPreserveTailAndOffsets() throws {
+    var chunker = PCMChunker(milliseconds: 200)
+    let pcm = Data((0..<14_400).map { UInt8(truncatingIfNeeded: $0) })
+    let full = try chunker.append(pcm)
+    let tail = try chunker.append(Data(), final: true)
+    let chunks = full + tail
+    #expect(full.count == 2)
+    #expect(chunks.map(\.frames) == [3200, 3200, 800])
+    #expect(chunks.map(\.startFrame) == [0, 3200, 6400])
+    #expect(chunks.reduce(Data()) { $0 + $1.data } == pcm)
+    #expect(chunker.finalSequence == 2)
+}
 @Test func queueIncludesInFlight() throws {
     var q = QueueBudget()
     for _ in 0..<6 { try q.reserve(8000) }
     #expect(q.frames == 48000)
     #expect(throws: ProtocolFailure.self) { try q.reserve(1) }
+    #expect(throws: ProtocolFailure.self) { try q.reserve(Int.max) }
     q.release(8000); try q.reserve(3200)
     #expect(q.frames == 43200); #expect(q.highWater == 48000)
 }
@@ -78,7 +92,10 @@ private func request(_ body: Data = Data()) -> Data {
     let store = try SessionStore(directory: dir)
     let id = try store.create(key: UUID().uuidString, spec: AudioSpec()).sessionID
     _ = try store.append(id: id, sequence: 0, start: 0, frames: 2, body: Data([1, 0, 2, 0]))
-    store.expire(now: Date().addingTimeInterval(11))
+    let now = ContinuousClock.now
+    store.expire(now: now.advanced(by: .seconds(CaptureLimits.receiverIdleSeconds - 1)))
+    #expect(store.snapshots[0].state == "receiving")
+    store.expire(now: now.advanced(by: .seconds(CaptureLimits.receiverIdleSeconds + 1)))
     #expect(store.snapshots[0].state == "failed")
     #expect(throws: ProtocolFailure.self) { try store.stop(id: id, request: StopRequest(finalSequence: 0, totalFrames: 2)) }
     let id2 = try store.create(key: UUID().uuidString, spec: AudioSpec()).sessionID
@@ -110,6 +127,27 @@ private func request(_ body: Data = Data()) -> Data {
     let converter = PCMConverter()
     _ = try await converter.convert(AudioPacket(channels: [[Float](repeating: 0.1, count: 1024)], sampleRate: 48000))
     await #expect(throws: ProtocolFailure.self) { try await converter.convert(AudioPacket(channels: [[Float](repeating: 0.1, count: 1024)], sampleRate: 44100)) }
+}
+
+@Test func microphoneBuffersPreserveFirstAndLastFramesAndMeter() async throws {
+    guard #available(macOS 27, *) else { return }
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+    let input = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600))
+    let samples = try #require(input.floatChannelData)[0]
+    let converter = PCMConverter()
+    var pcm = Data()
+    for (index, value) in [Float(0.25), 0, -0.25].enumerated() {
+        input.frameLength = 1600
+        for frame in 0..<1600 { samples[frame] = value }
+        let block = try await converter.convertCapture(AVReadOnlyAudioPCMBuffer(copying: input))
+        #expect(abs(block.peakDB - (index == 1 ? -120 : -12.0412)) < 0.01)
+        pcm.append(block.pcm)
+    }
+    pcm.append(try await converter.drain())
+    #expect(pcm.count == 9600)
+    #expect(pcm.prefix(2) == Data([0, 32]))
+    #expect(pcm[3200..<6400].allSatisfy { $0 == 0 })
+    #expect(pcm.suffix(2) == Data([0, 224]))
 }
 
 @Test(arguments: [16000.0, 44100.0, 48000.0]) func onsetAndFinalBurstSurviveConversion(rate: Double) async throws {

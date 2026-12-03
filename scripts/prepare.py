@@ -29,7 +29,13 @@ if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label):
 host = label + '.local'
 config_path = local / 'config.json'
 previous = json.loads(config_path.read_text()) if config_path.exists() else {}
+installed_config = pathlib.Path.home() / 'Library/Application Support/AuMic/config.json'
+if not previous.get('token') and installed_config.is_file():
+    previous = json.loads(installed_config.read_text())
 config = dict(host=host, port=18765, token=previous.get('token') or secrets.token_hex(32))
+for field in ('inputDeviceUID', 'outputDeviceUID'):
+    if field in previous:
+        config[field] = previous[field]
 config_path.write_text(json.dumps(config, indent=2) + '\n')
 os.chmod(config_path, 0o600)
 # The development-only ATS exception is scoped to the selected local hostname.

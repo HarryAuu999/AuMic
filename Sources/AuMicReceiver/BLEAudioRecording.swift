@@ -1,18 +1,21 @@
 import AuMicCore
 import Foundation
+import OSLog
 
-/// One transfer, owned by the peripheral manager's main queue.
+/// One transfer, owned by the receiver's serial queue.
 final class BLEAudioRecording {
-    struct Metrics: Codable {
+    struct Metrics: Codable, Sendable {
         var frames = 0
         var packets = 0
         var codec: String?
+        var lowLatencyRequested: Bool?
         var payloadBytes = 0
         var expectedFrames: Int?
         var framesAtStop: Int?
         var watchPeakQueueFrames: Int?
         var watchStopToFinishSendMS: Int?
         var macStopMarkerToSavedMS: Int?
+        var macStopMarkerToArchiveObservedMS: Int?
         var firstPacketMS: Int?
         var maxPacketGapMS = 0
         var gapExpectedFrame: Int?
@@ -24,19 +27,25 @@ final class BLEAudioRecording {
     let file: URL
     private(set) var metrics = Metrics()
     private let sink: any PCMConsumer
+    private let saveDiagnostics: Bool
+    private let metricsQueue: DispatchQueue?
+    private static let log = Logger(subsystem: "com.harry.aumic.mac", category: "BLEArchive")
+    private let endIncomplete: (String, SessionStore.IncompleteAudio) -> Void
     private let startedAt = ContinuousClock.now
     private var lastPacket: ContinuousClock.Instant?
     private var stopMarker: ContinuousClock.Instant?
 
-    init(directory: URL) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        file = directory.appendingPathComponent("BLE-\(UUID().uuidString).wav")
-        sink = try WAVConsumer(url: file)
-    }
+    func progressPacket() -> Data { BLEAudioWire.packet(.progress, metrics.frames) }
 
-    init(file: URL, sink: any PCMConsumer) {
+    init(file: URL, sink: any PCMConsumer, saveDiagnostics: Bool = true, lowLatencyRequested: Bool? = nil,
+         metricsQueue: DispatchQueue? = nil,
+         endIncomplete: ((String, SessionStore.IncompleteAudio) -> Void)? = nil) {
         self.file = file
         self.sink = sink
+        self.saveDiagnostics = saveDiagnostics
+        self.metricsQueue = metricsQueue
+        metrics.lowLatencyRequested = lowLatencyRequested
+        self.endIncomplete = endIncomplete ?? { _, _ in sink.cancel() }
     }
 
     func append(offset: Int, payload: Data, compressed: Bool = false) throws {
@@ -85,29 +94,47 @@ final class BLEAudioRecording {
             throw ProtocolFailure(409, "蓝牙尾音帧数不完整")
         }
         try sink.finish()
-        metrics.macStopMarkerToSavedMS = BLEAudioWire.milliseconds(stopMarker.duration(to: .now))
         metrics.complete = true
-        do { try saveMetrics() }
-        catch { metrics.complete = false; throw error }
+        if metricsQueue == nil {
+            metrics.macStopMarkerToSavedMS = BLEAudioWire.milliseconds(stopMarker.duration(to: .now))
+            do { try saveMetrics() }
+            catch { metrics.complete = false; throw error }
+        }
     }
 
-    func fail(_ error: String) {
+    func observeCompletedArchive() {
+        guard metricsQueue != nil, metrics.macStopMarkerToArchiveObservedMS == nil, let stopMarker else { return }
+        metrics.macStopMarkerToArchiveObservedMS = BLEAudioWire.milliseconds(stopMarker.duration(to: .now))
+        try? saveMetrics()
+    }
+
+    func fail(_ error: String, audio: SessionStore.IncompleteAudio = .discard) {
+        guard metrics.error == nil else { return }
         metrics.complete = false
         metrics.error = error
-        sink.cancel()
+        endIncomplete(error, audio)
         try? saveMetrics()
     }
 
     private func saveMetrics() throws {
-        try JSONEncoder().encode(metrics).write(to: file.deletingPathExtension().appendingPathExtension("ble.json"), options: .atomic)
+        guard saveDiagnostics else { return }
+        let target = file.deletingPathExtension().appendingPathExtension("ble.json")
+        let metrics = metrics
+        if let metricsQueue {
+            metricsQueue.async {
+                do { try JSONEncoder().encode(metrics).write(to: target, options: .atomic) }
+                catch { Self.log.error("Failed to write BLE timing metrics") }
+            }
+        } else {
+            try JSONEncoder().encode(metrics).write(to: target, options: .atomic)
+        }
     }
 }
 
-// Coalesce small radio packets before writing to the same store and live output as Wi-Fi.
+// Original packet boundaries flow directly to playback and optional archive.
 final class BLESessionSink: PCMConsumer {
     private let store: SessionStore
     private let id: String
-    private var chunker = PCMChunker(milliseconds: 250)
     private var onFirstPCM: (() throws -> Void)?
 
     init(store: SessionStore, id: String, onFirstPCM: (() throws -> Void)? = nil) {
@@ -116,26 +143,21 @@ final class BLESessionSink: PCMConsumer {
         self.onFirstPCM = onFirstPCM
     }
 
-    private func write(_ chunks: [PCMChunk]) throws {
-        for chunk in chunks {
-            _ = try store.append(id: id, sequence: chunk.sequence, start: chunk.startFrame,
-                                 frames: chunk.frames, body: chunk.data)
-        }
-    }
-
     func append(_ chunk: PCMChunk) throws {
         if let start = onFirstPCM {
             onFirstPCM = nil
             try start()
         }
-        try write(chunker.append(chunk.data))
+        try store.appendBluetooth(id: id, chunk: chunk)
     }
 
     func finish() throws {
-        try write(chunker.append(Data(), final: true))
-        _ = try store.stop(id: id, request: StopRequest(finalSequence: chunker.finalSequence,
-                                                         totalFrames: chunker.totalFrames))
+        try store.stopBluetooth(id: id)
     }
 
     func cancel() { store.fail(id: id, reason: "蓝牙收音中断") }
+
+    func endIncomplete(reason: String, audio: SessionStore.IncompleteAudio) {
+        store.fail(id: id, reason: reason, audio: audio)
+    }
 }

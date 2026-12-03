@@ -9,7 +9,9 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         var slow = false; var pendingStops = 0; var stops = 0
         var healthTimeouts = 0; var healthAttempts = 0
         var unreachableName = false; var wrongReceiver = false
+        var stallPrimaryUpload = false
         var addresses: [String] = []; var authHeaders: [String?] = []
+        var creationKeys: [String?] = []
     }
     static let state = Mutex(State())
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -20,6 +22,9 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
             state.paths.append(path)
             state.addresses.append(request.url!.host!)
             state.authHeaders.append(request.value(forHTTPHeaderField: "Authorization"))
+            if path == "/v1/sessions" || path == "/v1/sessions/abort" {
+                state.creationKeys.append(request.value(forHTTPHeaderField: "Idempotency-Key"))
+            }
             if path == "/health" { state.healthAttempts += 1 }
             if path.contains("chunks") { state.attempts += 1 }
             if path.hasSuffix("/stop") { state.stops += 1 }
@@ -32,7 +37,7 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
            state.healthAttempts <= state.healthTimeouts || (state.unreachableName && request.url!.host == "localhost") {
             client?.urlProtocol(self, didFailWithError: URLError(.timedOut)); return
         }
-        if path.contains("chunks"), (state.attempts == 1 || state.failAll), !state.conflict {
+        if path.contains("chunks"), (state.attempts == 1 || state.failAll || (state.stallPrimaryUpload && request.url!.host == "localhost")), !state.conflict {
             client?.urlProtocol(self, didFailWithError: URLError(.timedOut)); return
         }
         if path == "/health" {
@@ -62,6 +67,18 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
                               configuration: config, progress: { _ in })
     }
     private let chunk = PCMChunk(sequence: 0, startFrame: 0, data: Data(repeating: 1, count: 16000))
+    @Test func explicitAbortUsesTheCreateKeyAndIsSubmittedOnlyOnce() async throws {
+        StubProtocol.state.withLock { $0 = .init() }
+        let c = client()
+        try await c.create()
+        await c.abort()
+        await c.abort()
+        let state = StubProtocol.state.withLock { $0 }
+        #expect(state.paths == ["/v1/sessions", "/v1/sessions/abort"])
+        let key = try #require(state.creationKeys.first ?? nil)
+        #expect(state.creationKeys.last == .some(key))
+        await #expect(throws: CancellationError.self) { try await c.enqueue(chunk) }
+    }
     @Test func transientHealthTimeoutDoesNotPreventCapture() async throws {
         StubProtocol.state.withLock { $0 = .init(healthTimeouts: 1) }
         let c = client()
@@ -98,6 +115,32 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         let state = StubProtocol.state.withLock { $0 }
         #expect(state.attempts == 2); #expect(state.paths.last == "/v1/sessions/session/stop")
     }
+    @Test func firstUploadStallRecoversOnVerifiedAddressWithoutOpeningAnotherRecording() async throws {
+        StubProtocol.state.withLock { $0 = .init(stallPrimaryUpload: true) }
+        let c = client(fallback: URL(string: "http://192.168.0.2")!)
+        _ = try await c.health()
+        try await c.create()
+        try await c.enqueue(chunk)
+        try await c.finish(finalSequence: 0, totalFrames: 8000)
+        let state = StubProtocol.state.withLock { $0 }
+        #expect(state.paths == ["/health", "/v1/sessions", "/v1/sessions/session/chunks/0", "/health",
+                                "/v1/sessions/session/chunks/0", "/v1/sessions/session/stop"])
+        #expect(state.addresses.suffix(3).allSatisfy { $0 == "192.168.0.2" })
+        #expect(state.authHeaders[3] == nil)
+    }
+
+    @Test func wrongReceiverNeverGetsAudioDuringUploadRecovery() async throws {
+        StubProtocol.state.withLock { $0 = .init(wrongReceiver: true, stallPrimaryUpload: true) }
+        let c = client(fallback: URL(string: "http://192.168.0.2")!)
+        try await c.create()
+        try await c.enqueue(chunk)
+        await #expect(throws: URLError.self) { try await c.finish(finalSequence: 0, totalFrames: 8000) }
+        let state = StubProtocol.state.withLock { $0 }
+        let alternate = state.addresses.indices.filter { state.addresses[$0] == "192.168.0.2" }
+        #expect(alternate.count == 1)
+        #expect(alternate.allSatisfy { state.paths[$0] == "/health" && state.authHeaders[$0] == nil })
+    }
+
     @Test func waitsForPlaybackAfterUpload() async throws {
         StubProtocol.state.withLock { $0 = .init(pendingStops: 2) }
         let c = client()
@@ -105,6 +148,18 @@ private final class StubProtocol: URLProtocol, @unchecked Sendable {
         try await c.enqueue(chunk)
         try await c.finish(finalSequence: 0, totalFrames: 8000)
         #expect(StubProtocol.state.withLock { $0.stops } == 3)
+    }
+
+    @Test func expiredStopDeadlineDoesNotSendStop() async throws {
+        StubProtocol.state.withLock { $0 = .init() }
+        let c = client()
+        try await c.create()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(-1))
+        await #expect(throws: ProtocolFailure.self) {
+            try await c.finish(finalSequence: -1, totalFrames: 0, deadline: deadline)
+        }
+        #expect(StubProtocol.state.withLock { $0.stops } == 0)
+        await c.cancel()
     }
 
     @Test func conflictsAreNotRetriedOrCompleted() async throws {

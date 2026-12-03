@@ -4,6 +4,112 @@ import Testing
 import AuMicCore
 
 struct BLEAudioRecordingTests {
+    @Test(arguments: [false, true])
+    func lostNotificationsReachTheThreeSecondLimitOnlyWithoutReads(fallback: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try SessionStore(directory: directory)
+        let id = try store.create(key: UUID().uuidString, spec: AudioSpec(), transport: .bluetooth, saveRecording: false).sessionID
+        let recording = BLEAudioRecording(file: directory.appendingPathComponent(id + ".wav"),
+                                          sink: BLESessionSink(store: store, id: id), saveDiagnostics: false)
+        var progress = BLEProgress()
+        let start = ContinuousClock.now
+        progress.beginWaiting(at: start)
+        let quantum = 1600
+        let pcm = Data(repeating: 0, count: quantum * 2)
+        var sent = 0
+        var reads = 0
+        for step in 0..<100 {
+            let now = start.advanced(by: .milliseconds(step * 100))
+            // Deliberately drop every notification. The Mac still receives every frame sent.
+            if fallback && progress.shouldRead(at: now) {
+                let reply = try BLEAudioWire.read(recording.progressPacket())
+                #expect(reply.kind == .progress)
+                try progress.receive(reply.value, sent: sent, at: now)
+                reads += 1
+            }
+            if sent + quantum - progress.acknowledgedFrames > CaptureLimits.queuedFrames { break }
+            try recording.append(offset: sent, payload: pcm)
+            sent += quantum
+        }
+        #expect(sent == (fallback ? 160_000 : 48_000))
+        #expect(recording.metrics.frames == sent)
+        if fallback {
+            #expect(reads > 0)
+            let confirmed = progress.acknowledgedFrames
+            try progress.receive(confirmed - 1, sent: sent, at: start.advanced(by: .seconds(10)))
+            #expect(progress.acknowledgedFrames == confirmed)
+            #expect(throws: ProtocolFailure.self) { try progress.receive(sent + 1, sent: sent, at: start) }
+        }
+    }
+    @Test func completionKeepsOldAcknowledgementAndOptionallyCarriesExactSessionID() throws {
+        let id = "AABBCCDD-EEFF-1234-8000-001122334455"
+        let packet = try BLEAudioWire.read(BLEAudioWire.packet(.complete, 800, payload: BLEAudioWire.sessionPayload(id)))
+        #expect(packet.kind == .complete && packet.value == 800)
+        #expect(BLEAudioWire.sessionID(from: packet.payload) == id)
+        let old = try BLEAudioWire.read(BLEAudioWire.packet(.complete, 800))
+        #expect(old.kind == .complete && old.value == 800)
+        #expect(BLEAudioWire.sessionID(from: old.payload) == nil)
+        #expect(throws: ProtocolFailure.self) { try BLEAudioWire.read(Data([2, 0, 0, 0, 0, 1, 0])) }
+    }
+    private func makeStandaloneRecording(in directory: URL) throws -> BLEAudioRecording {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("recording.wav")
+        return BLEAudioRecording(file: file, sink: try WAVConsumer(url: file))
+    }
+
+    @Test func bluetoothCanFinishWithoutSavingDiagnostics() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try SessionStore(directory: directory)
+        let id = try store.create(key: UUID().uuidString, spec: AudioSpec(), transport: .bluetooth, saveRecording: false).sessionID
+        let recording = BLEAudioRecording(file: directory.appendingPathComponent(id + ".wav"),
+                                          sink: BLESessionSink(store: store, id: id), saveDiagnostics: false)
+        try recording.append(offset: 0, payload: Data([1, 0, 2, 0]))
+        #expect(throws: ProtocolFailure.self) {
+            try store.append(id: id, sequence: 1, start: 2, frames: 1, body: Data([3, 0]))
+        }
+        try recording.markStopped(offset: 2)
+        try recording.append(offset: 2, payload: Data([3, 0]))
+        try recording.finish(expectedFrames: 3, peakQueueFrames: 0, watchElapsedMS: 1)
+        let snapshot = try #require(store.snapshots.first)
+        #expect(snapshot.state == "complete")
+        #expect(snapshot.frames == 3 && snapshot.chunks == 2 && snapshot.transport == .bluetooth)
+        #expect(snapshot.file.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    @Test func bluetoothPlaysPacketsAndDrainsAfterDisconnect() throws {
+        final class Output: PCMConsumer {
+            var pcm = Data()
+            var finished = 0
+            var cancelled = 0
+            func append(_ chunk: PCMChunk) throws { pcm.append(chunk.data) }
+            func finish() throws { finished += 1 }
+            func cancel() { cancelled += 1 }
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = Output()
+        let store = try SessionStore(directory: directory, consumerFactory: { _ in output })
+        let id = try store.create(key: UUID().uuidString, spec: AudioSpec(), transport: .bluetooth).sessionID
+        let sink = BLESessionSink(store: store, id: id)
+        let recording = BLEAudioRecording(file: directory.appendingPathComponent(id + ".wav"), sink: sink,
+                                          endIncomplete: sink.endIncomplete(reason:audio:))
+        let pcm = Data([1, 0, 2, 0])
+        try recording.append(offset: 0, payload: pcm)
+        #expect(output.pcm == pcm)
+        #expect(store.snapshots.first?.frames == 2)
+        recording.fail("断线", audio: .drain)
+        recording.fail("重复断线", audio: .drain)
+        #expect(output.pcm == pcm)
+        #expect(output.finished == 1 && output.cancelled == 0)
+        #expect(!recording.metrics.complete)
+        let snapshot = try #require(store.snapshots.first)
+        #expect(snapshot.state == "failed" && snapshot.error == "断线")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: snapshot.file)).dropFirst(44) == pcm)
+    }
+
     @Test func liveBluetoothFeedsSharedOutputBeforeStopAndPreservesLongTail() throws {
         final class Output: PCMConsumer {
             var bytes = Data()
@@ -16,7 +122,7 @@ struct BLEAudioRecordingTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let output = Output()
         let store = try SessionStore(directory: directory, consumerFactory: { _ in output })
-        let id = try store.create(key: UUID().uuidString, spec: AudioSpec()).sessionID
+        let id = try store.create(key: UUID().uuidString, spec: AudioSpec(), transport: .bluetooth).sessionID
         let recording = BLEAudioRecording(file: directory.appendingPathComponent(id + ".wav"),
                                           sink: BLESessionSink(store: store, id: id))
         let block = Data(repeating: 0, count: 2_000)
@@ -25,10 +131,11 @@ struct BLEAudioRecordingTests {
         for index in 0..<1_001 {
             try recording.append(offset: index * 1_000, payload: payload, compressed: true)
         }
-        #expect(output.bytes.count == 2_000_000)
+        #expect(output.bytes.count == 2_002_000)
         #expect(!output.finished)
         try recording.markStopped(offset: 1_001_000)
         try recording.append(offset: 1_001_000, payload: encoder.encode(Data([7, 0])), compressed: true)
+        #expect(output.bytes.count == 2_002_002)
         try recording.finish(expectedFrames: 1_001_001, peakQueueFrames: 0, watchElapsedMS: 0)
         #expect(output.finished)
         #expect(output.bytes.count == 2_002_002)
@@ -44,7 +151,7 @@ struct BLEAudioRecordingTests {
         try link.arm()
 
         func begin() throws -> (String, BLEAudioRecording) {
-            let id = try store.create(key: UUID().uuidString, spec: AudioSpec()).sessionID
+            let id = try store.create(key: UUID().uuidString, spec: AudioSpec(), transport: .bluetooth).sessionID
             let sink = BLESessionSink(store: store, id: id) { try link.start(id: id) }
             return (id, BLEAudioRecording(file: directory.appendingPathComponent(id + ".wav"), sink: sink))
         }
@@ -80,7 +187,7 @@ struct BLEAudioRecordingTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let output = Output()
         let store = try SessionStore(directory: directory, consumerFactory: { _ in output })
-        let id = try store.create(key: UUID().uuidString, spec: AudioSpec()).sessionID
+        let id = try store.create(key: UUID().uuidString, spec: AudioSpec(), transport: .bluetooth).sessionID
         let recording = BLEAudioRecording(file: directory.appendingPathComponent(id + ".wav"),
                                           sink: BLESessionSink(store: store, id: id))
         let pcm = Data(repeating: 1, count: 8000)
@@ -92,7 +199,7 @@ struct BLEAudioRecordingTests {
         #expect(output.cancelled)
         #expect(store.snapshots.first?.state == "failed")
 
-        let nextID = try store.create(key: UUID().uuidString, spec: AudioSpec()).sessionID
+        let nextID = try store.create(key: UUID().uuidString, spec: AudioSpec(), transport: .bluetooth).sessionID
         let next = BLEAudioRecording(file: directory.appendingPathComponent(nextID + ".wav"),
                                       sink: BLESessionSink(store: store, id: nextID))
         try next.append(offset: 0, payload: pcm)
@@ -115,7 +222,7 @@ struct BLEAudioRecordingTests {
     @Test func tenSecondADPCMRecordingKeepsOffsetsTailAndSpeechBandSignal() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let recording = try BLEAudioRecording(directory: directory)
+        let recording = try makeStandaloneRecording(in: directory)
         var encoder = BLEADPCM.Encoder()
         let total = 160_000
         let capacity = BLEADPCM.frameCapacity(bytes: 504)
@@ -165,7 +272,7 @@ struct BLEAudioRecordingTests {
     func tenSecondsSurvivePacketBoundaries(payloadBytes: Int) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let recording = try BLEAudioRecording(directory: directory)
+        let recording = try makeStandaloneRecording(in: directory)
         let frames = 160_000
         let pcm = Data((0..<(frames * 2)).map { UInt8(truncatingIfNeeded: $0 ^ ($0 >> 8)) })
         var offset = 0
@@ -174,9 +281,7 @@ struct BLEAudioRecordingTests {
                 try recording.markStopped(offset: offset)
             }
             let end = min(offset + payloadBytes / 2, frames)
-            let packet = BLEAudioWire.packet(.audio, offset, payload: pcm[(offset * 2)..<(end * 2)])
-            let decoded = try BLEAudioWire.read(packet)
-            try recording.append(offset: decoded.value, payload: decoded.payload)
+            try recording.append(offset: offset, payload: pcm[(offset * 2)..<(end * 2)])
             offset = end
         }
         try recording.finish(expectedFrames: frames, peakQueueFrames: 16_000, watchElapsedMS: 0)
@@ -194,11 +299,10 @@ struct BLEAudioRecordingTests {
     @Test func preservesPCMOnBothSidesOfStopMarker() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let recording = try BLEAudioRecording(directory: directory)
+        let recording = try makeStandaloneRecording(in: directory)
         let first = Data([1, 2, 3, 4])
         let tail = Data([5, 6])
-        let frame = try BLEAudioWire.read(BLEAudioWire.packet(.audio, 0, payload: first))
-        try recording.append(offset: frame.value, payload: frame.payload)
+        try recording.append(offset: 0, payload: first)
         try recording.markStopped(offset: 2)
         try recording.append(offset: 2, payload: tail)
         try recording.finish(expectedFrames: 3, peakQueueFrames: 2, watchElapsedMS: 12)
@@ -214,7 +318,7 @@ struct BLEAudioRecordingTests {
     @Test func rejectsDiscontinuousOffsetsAndShortTail() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let recording = try BLEAudioRecording(directory: directory)
+        let recording = try makeStandaloneRecording(in: directory)
         try recording.append(offset: 0, payload: Data([1, 2]))
         #expect(throws: ProtocolFailure.self) {
             try recording.append(offset: 2, payload: Data([3, 4]))

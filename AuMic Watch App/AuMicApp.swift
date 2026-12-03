@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AppIntents
 
 @main
 struct AuMic_Watch_AppApp: App {
@@ -13,5 +14,19 @@ struct AuMic_Watch_AppApp: App {
         WindowGroup {
             ContentView()
         }
+    }
+}
+
+struct OpenAuMic: AppIntent {
+    static let title: LocalizedStringResource = "打开 AuMic"
+    static let supportedModes: IntentModes = .foreground(.immediate)
+
+    func perform() async throws -> some IntentResult { .result() }
+}
+
+struct AuMicShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: OpenAuMic(), phrases: ["打开 \(.applicationName)"],
+                    shortTitle: "打开 AuMic", systemImageName: "waveform")
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 import AVFoundation
 
-/// A value copy of microphone input. The audio callback only makes this bounded copy.
+/// A value representation of PCM input for clients without an AVAudioPCMBuffer.
 public struct AudioPacket: Sendable {
     public let channels: [[Float]]
     public let sampleRate: Double
@@ -15,18 +15,39 @@ public actor PCMConverter {
     public func convert(_ packet: AudioPacket) throws -> Data {
         guard !packet.channels.isEmpty, let count = packet.channels.first?.count, count > 0,
               packet.channels.allSatisfy({ $0.count == count }), packet.sampleRate > 0 else { throw ProtocolFailure(500, "无效麦克风格式") }
-        if inputFormat == nil {
-            let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: packet.sampleRate, channels: AVAudioChannelCount(packet.channels.count), interleaved: false)!
-            inputFormat = format; converter = AVAudioConverter(from: format, to: outputFormat)
+        let format = inputFormat ?? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: packet.sampleRate,
+                                                  channels: AVAudioChannelCount(packet.channels.count), interleaved: false)!
+        guard format.sampleRate == packet.sampleRate, format.channelCount == packet.channels.count else {
+            throw ProtocolFailure(500, "输入格式变化，请重新开始")
         }
-        guard let inputFormat, let converter, inputFormat.sampleRate == packet.sampleRate,
-              inputFormat.channelCount == packet.channels.count else { throw ProtocolFailure(500, "输入格式变化，请重新开始") }
-        let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(count))!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count))!
         buffer.frameLength = AVAudioFrameCount(count)
         for channel in 0..<packet.channels.count {
             packet.channels[channel].withUnsafeBufferPointer { source in
                 buffer.floatChannelData![channel].update(from: source.baseAddress!, count: count)
             }
+        }
+        return try convertBuffer(buffer)
+    }
+    @available(macOS 27, watchOS 27, *)
+    public func convertCapture(_ buffer: AVReadOnlyAudioPCMBuffer) throws -> (pcm: Data, peakDB: Double) {
+        guard buffer.format.channelCount > 0, buffer.frameLength > 0, !buffer.format.isInterleaved,
+              case .float(let samples) = buffer.channelData(0) else {
+            throw ProtocolFailure(500, "麦克风缓冲格式变化")
+        }
+        var energy: Float = 0
+        for index in 0..<buffer.frameLength { energy += samples[index] * samples[index] }
+        let rms = sqrt(energy / Float(buffer.frameLength))
+        let db = 20 * log10(max(Double(rms), 0.000001))
+        return (try convertBuffer(AVAudioPCMBuffer(copying: buffer)), db)
+    }
+    private func convertBuffer(_ buffer: AVAudioPCMBuffer) throws -> Data {
+        if inputFormat == nil {
+            inputFormat = buffer.format
+            converter = AVAudioConverter(from: buffer.format, to: outputFormat)
+        }
+        guard let inputFormat, let converter, inputFormat == buffer.format else {
+            throw ProtocolFailure(500, "输入格式变化，请重新开始")
         }
         return try pull(converter, input: buffer, end: false)
     }

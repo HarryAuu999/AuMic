@@ -2,6 +2,7 @@ import Foundation
 import AuMicCore
 @preconcurrency import CoreBluetooth
 
+/// Receives Watch audio on the same serial queue as the receiver session store.
 final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     private(set) var message = "蓝牙未开启"
     private weak var server: HTTPServer?
@@ -15,6 +16,13 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     private var transfer: BLEAudioRecording?
     private var pendingStatus: (CBCentral, Data)?
     private var lastReportedFrames = 0
+    private let requestLowLatency = !CommandLine.arguments.contains("--ble-system-latency")
+    private var recentMetrics: [(String, BLEAudioRecording.Metrics)] = []
+    var metricsBySession: [String: BLEAudioRecording.Metrics] {
+        var snapshots = Dictionary(uniqueKeysWithValues: recentMetrics)
+        if let sessionID, let transfer { snapshots[sessionID] = transfer.metrics }
+        return snapshots
+    }
     func start(server: HTTPServer, queue: DispatchQueue, token: String) {
         guard manager == nil else { return }
         self.server = server
@@ -42,7 +50,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
             let stream = CBMutableCharacteristic(type: CBUUID(string: BLEAudioWire.stream),
                 properties: [.write, .writeWithoutResponse], value: nil, permissions: .writeable)
             let status = CBMutableCharacteristic(type: CBUUID(string: BLEAudioWire.status),
-                properties: .notify, value: nil, permissions: [])
+                properties: [.notify, .read], value: nil, permissions: .readable)
             let service = CBMutableService(type: serviceID, primary: true)
             service.characteristics = [stream, status]
             notify = status
@@ -75,8 +83,12 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         guard let first = requests.first else { return }
         if requests.count == 1, let data = first.value, data.first == BLEAudioWire.Kind.begin.rawValue {
+            let started = ContinuousClock.now
             let accepted = begin(data, from: first.central)
+            if accepted && requestLowLatency { peripheral.setDesiredConnectionLatency(.low, for: first.central) }
+            let elapsed = started.duration(to: .now)
             peripheral.respond(to: first, withResult: accepted ? .success : .writeNotPermitted)
+            if accepted, let sessionID { server?.traceDictation("ble_begin_response", id: sessionID, elapsed: elapsed) }
             return
         }
 
@@ -87,12 +99,27 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         do {
             for data in requests.compactMap(\.value) {
                 try receive(data, into: transfer, from: first.central)
+                if self.transfer !== transfer { break }
             }
             peripheral.respond(to: first, withResult: .success)
         } catch {
-            fail(error.localizedDescription)
+            if !waitingForDrain { fail(error.localizedDescription) }
             peripheral.respond(to: first, withResult: .unlikelyError)
         }
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        guard request.characteristic.uuid == notify?.uuid,
+              request.central.identifier == sender?.identifier, let transfer else {
+            peripheral.respond(to: request, withResult: .readNotPermitted)
+            return
+        }
+        guard request.offset == 0 else {
+            peripheral.respond(to: request, withResult: .invalidOffset)
+            return
+        }
+        request.value = transfer.progressPacket()
+        peripheral.respond(to: request, withResult: .success)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
@@ -109,7 +136,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         guard data == BLEAudioWire.begin(token: token), transfer == nil, pendingStatus == nil else { return false }
         do {
             guard let server else { return false }
-            let recording = try server.beginBLE()
+            let recording = try server.beginBLE(lowLatencyRequested: requestLowLatency)
             sessionID = recording.id
             transfer = recording.recording
             sender = central
@@ -120,16 +147,24 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     }
 
     private func receive(_ data: Data, into transfer: BLEAudioRecording, from central: CBCentral) throws {
-        guard !waitingForDrain else { throw ProtocolFailure(409, "蓝牙会话已结束收音") }
         let packet = try BLEAudioWire.read(data)
+        if packet.kind == .abort {
+            guard packet.value == 0, packet.payload.isEmpty else { throw ProtocolFailure(400, "蓝牙取消消息无效") }
+            if !waitingForDrain { fail("已在手表取消采集", notifyWatch: false) }
+            return
+        }
+        guard !waitingForDrain else { throw ProtocolFailure(409, "蓝牙会话已结束收音") }
         switch packet.kind {
-        case .audio, .adpcm:
-            try transfer.append(offset: packet.value, payload: packet.payload, compressed: packet.kind == .adpcm)
+        case .adpcm:
+            try transfer.append(offset: packet.value, payload: packet.payload, compressed: true)
+            if packet.value == 0, let sessionID { server?.traceDictation("ble_first_audio_accepted", id: sessionID) }
             let frames = transfer.metrics.frames
             if frames - lastReportedFrames >= BLEAudioWire.ackInterval {
+                let firstProgress = lastReportedFrames == 0
                 lastReportedFrames = frames
                 message = "蓝牙已收到 \(frames) 帧"
                 send(.progress, frames: frames, to: central)
+                if firstProgress, let sessionID { server?.traceDictation("ble_first_progress_queued", id: sessionID) }
             }
         case .stopped:
             try transfer.markStopped(offset: packet.value)
@@ -151,10 +186,18 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         guard let sessionID, let transfer else { return }
         let session = sessions.first { $0.sessionID == sessionID }
         let output = playback.first { $0.sessionID == sessionID }
-        if session?.state == "failed" || output?.state == "failed" || (link.sessionID == sessionID && link.state == .uncertain) {
-            fail(session?.error ?? output?.error ?? link.detail)
-        } else if waitingForDrain && output?.state == "drained" {
-            if let sender { send(.complete, frames: transfer.metrics.frames, to: sender) }
+        let needsRecovery = link.sessionID == sessionID && link.state == .uncertain
+        if session?.state == "failed" || output?.state == "failed" || needsRecovery {
+            fail(session?.error ?? output?.error ?? link.detail, needsRecovery: needsRecovery)
+        } else if waitingForDrain && session?.state == "complete" {
+            transfer.observeCompletedArchive()
+            guard output?.state == "drained", link.sessionID != sessionID || link.state == .ended else { return }
+            if let sender {
+                // Older clients ignore the optional completion payload.
+                let id = BLEAudioWire.sessionPayload(sessionID)
+                let payload = id.count + BLEAudioWire.headerSize <= sender.maximumUpdateValueLength ? id : Data()
+                send(.complete, frames: transfer.metrics.frames, to: sender, payload: payload)
+            }
             message = "蓝牙尾音已播完"
             clearTransfer()
         }
@@ -165,29 +208,41 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
             // A validated stop already arrived. Let Mac finish playback and end dictation.
             sender = nil
         } else {
-            fail(reason, notifyWatch: false)
+            fail(reason, notifyWatch: false, audio: .drain)
         }
     }
 
+    func timedOut(id: String) {
+        if sessionID == id { fail("超过\(CaptureLimits.receiverIdleSeconds)秒没有收到蓝牙音频，会话未完成", audio: .drain) }
+    }
+
     private func clearTransfer() {
+        if let sessionID, let transfer {
+            recentMetrics.append((sessionID, transfer.metrics))
+            if recentMetrics.count > SessionStore.recentSessionLimit { recentMetrics.removeFirst() }
+        }
         sessionID = nil
         waitingForDrain = false
         transfer = nil
         sender = nil
     }
 
-    private func fail(_ error: String, notifyWatch: Bool = true) {
+    private func fail(_ error: String, notifyWatch: Bool = true, audio: SessionStore.IncompleteAudio = .drain,
+                      needsRecovery: Bool = false) {
         guard let transfer else { return }
-        transfer.fail(error)
-        if let sessionID { server?.abortBLE(id: sessionID, reason: error) }
+        transfer.fail(error, audio: audio)
+        if let sessionID { server?.failedBLE(id: sessionID) }
         message = "蓝牙未收齐 · 已收 \(transfer.metrics.frames) 帧 · \(error)"
-        if notifyWatch, let sender { send(.failed, frames: transfer.metrics.frames, to: sender) }
+        if notifyWatch, let sender {
+            let payload = needsRecovery ? Data([BLEAudioWire.microphoneRecoveryRequired]) : Data()
+            send(.failed, frames: transfer.metrics.frames, to: sender, payload: payload)
+        }
         clearTransfer()
     }
 
-    private func send(_ kind: BLEAudioWire.Kind, frames: Int, to central: CBCentral) {
+    private func send(_ kind: BLEAudioWire.Kind, frames: Int, to central: CBCentral, payload: Data = Data()) {
         guard let manager, let notify else { return }
-        let data = BLEAudioWire.packet(kind, frames)
+        let data = BLEAudioWire.packet(kind, frames, payload: payload)
         pendingStatus = manager.updateValue(data, for: notify, onSubscribedCentrals: [central]) ? nil : (central, data)
     }
 }

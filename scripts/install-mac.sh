@@ -7,15 +7,22 @@ requirement='anchor apple generic and identifier "com.harry.aumic.mac" and certi
 codesign --verify --strict -R="$requirement" "$src"
 [[ -d "$src" && "${src:h:h}" == "$PWD/.local/distribution" && "${src:t}" == AuMic.app ]] || exit 1
 mkdir -p "$HOME/Applications"
+legacy_data="$PWD/.local"
 if [[ -e "$dest" ]]; then
     codesign --verify --strict -R="$requirement" "$dest"
     if pgrep -f "^$dest/Contents/MacOS/" >/dev/null; then
         print -u2 '请先退出正在运行的 AuMic，再更新。'; exit 1
     fi
+    legacy_root=$(/usr/libexec/PlistBuddy -c "Print :AuMicRoot" "$dest/Contents/Info.plist" 2>/dev/null || true)
+    if [[ -n "$legacy_root" && -f "$legacy_root/.local/config.json" ]]; then
+        legacy_data="$legacy_root/.local"
+    fi
 fi
 stage=$(mktemp -d "$HOME/Applications/.aumic-update.XXXXXX")
+trap '/bin/rm -rf -- "$stage"' EXIT
 ditto "$src" "$stage/AuMic.app"
 codesign --verify --strict -R="$requirement" "$stage/AuMic.app"
+python3 scripts/migrate-mac-data.py "$legacy_data" "$HOME/Library/Application Support/AuMic"
 # Swap an existing bundle atomically on the same filesystem. The previous installed bundle is removed only after a successful exchange.
 python3 - "$stage/AuMic.app" "$dest" <<'PY'
 import ctypes, os, sys, shutil

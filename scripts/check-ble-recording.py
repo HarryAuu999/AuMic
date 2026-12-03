@@ -8,6 +8,7 @@ import wave
 from pathlib import Path
 
 LOCAL = Path(__file__).resolve().parents[1] / ".local"
+INSTALLED_RECORDINGS = Path.home() / "Library/Application Support/AuMic/recordings"
 MAX_WAV_FRAMES = ((1 << 32) - 1 - 36) // 2
 
 
@@ -43,11 +44,14 @@ def check(path):
             if len(wav.readframes(block)) != block * 2:
                 raise ValueError("WAV 数据提前结束")
             remaining -= block
-    saved_ms = count(metrics, "macStopMarkerToSavedMS")
+    if "macStopMarkerToArchiveObservedMS" in metrics:
+        archive_timing = f"到接收端确认归档完成 {count(metrics, 'macStopMarkerToArchiveObservedMS')} ms"
+    else:
+        archive_timing = f"到保存 {count(metrics, 'macStopMarkerToSavedMS')} ms"
     gap_ms = count(metrics, "maxPacketGapMS")
     return (f"{path.stem} · 文件完整 · {frames} 帧 / {frames / 16000:.2f} 秒\n"
             f"Mac 收到停录标记时已收 {at_stop} 帧，此后收齐 {frames - at_stop} 帧。\n"
-            f"Mac 从停录标记到保存 {saved_ms} ms，最大收包间隔 {gap_ms} ms。")
+            f"Mac 从停录标记{archive_timing}，最大收包间隔 {gap_ms} ms。")
 
 
 def main():
@@ -58,6 +62,7 @@ def main():
         path = args.recording
         if path is None:
             candidates = list((LOCAL / "recordings").glob("*.ble.json"))
+            candidates += list(INSTALLED_RECORDINGS.glob("*.ble.json"))
             candidates += list((LOCAL / "ble-recordings").glob("BLE-*.json"))
             path = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
             if path is None:

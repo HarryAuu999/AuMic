@@ -9,7 +9,7 @@ public struct ProtocolFailure: Error, LocalizedError, Sendable {
 }
 public struct AudioSpec: Codable, Equatable, Sendable {
     public var format = "PCM16LE"
-    public var sampleRate = 16000
+    public var sampleRate = CaptureLimits.sampleRate
     public var channels = 1
     public init() {}
 }
@@ -64,7 +64,7 @@ public struct PCMChunker: Sendable {
     public private(set) var totalFrames = 0
     public let framesPerChunk: Int
     public init(milliseconds: Int = 500) {
-        precondition([250, 500, 1000].contains(milliseconds))
+        precondition([200, 250, 500, 1000].contains(milliseconds))
         framesPerChunk = milliseconds * 16
     }
     public mutating func append(_ pcm: Data, final: Bool = false) throws -> [PCMChunk] {
@@ -86,7 +86,9 @@ public struct QueueBudget: Sendable {
     public private(set) var highWater = 0
     public init() {}
     public mutating func reserve(_ count: Int) throws {
-        guard count > 0, frames + count <= 48000 else { throw ProtocolFailure(503, "上传积压超过3秒，请检查网络后重新开始") }
+        guard count > 0, count <= CaptureLimits.queuedFrames - frames else {
+            throw ProtocolFailure(503, "上传积压超过\(CaptureLimits.queuedAudioSeconds)秒，请检查网络后重新开始")
+        }
         frames += count; highWater = max(highWater, frames)
     }
     public mutating func release(_ count: Int) { frames -= count }
@@ -98,7 +100,7 @@ public struct HTTPRequest: Sendable {
     public let headers: [String: String]
     public let body: Data
 }
-/// One request per connection. Never infer a request boundary from a TCP receive.
+/// Parses one HTTP request. Never infer a request boundary from a TCP receive.
 public struct HTTPRequestParser: Sendable {
     private var bytes = Data()
     private var headerEnd: Int?

@@ -27,20 +27,32 @@ struct ContentView: View {
             if !useBLEForCapture && CommandLine.arguments.contains("--check-connection") { recorder.probe() }
         }
         #endif
-        .onChange(of: useBLEForCapture) { _, _ in recorder.resetTransportStatus() }
-        .onChange(of: scenePhase, initial: true) { _, phase in recorder.sceneChanged(phase) }
+        .onChange(of: useBLEForCapture) { _, enabled in
+            recorder.resetTransportStatus()
+            updateBluetoothStandby(enabled && scenePhase == .active)
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            recorder.sceneChanged(phase)
+            updateBluetoothStandby(useBLEForCapture && phase == .active)
+        }
+    }
+    private func updateBluetoothStandby(_ enabled: Bool) {
+        #if DEBUG
+        if CommandLine.arguments.contains("--layout-check") { return }
+        #endif
+        recorder.setBluetoothStandby(enabled: enabled)
     }
     @ViewBuilder private var normalContent: some View {
-        if recorder.busy && !recorder.probeBusy {
+        if recorder.captureInProgress {
             CapturePanel(phase: recorder.state, ready: recorder.readyToSpeak, level: recorder.level,
-                         seconds: recorder.seconds, received: recorder.received, bleReceivedFrames: recorder.bleReceivedFrames, message: recorder.message,
+                         seconds: recorder.seconds, received: recorder.received, usesBluetooth: useBLEForCapture, message: recorder.message,
                          wakeBeforeStopping: luminanceReduced || scenePhase != .active,
                          onStopPressChanged: { recorder.stopPressChanged($0) },
                          onStop: { recorder.stop() }, onCancel: { recorder.cancel() })
         } else {
             ScrollView {
                 VStack(spacing: 9) {
-                    Text("AuMic · 17").font(.headline)
+                    Text("AuMic · 34").font(.headline)
                     Text(recorder.state.rawValue).foregroundStyle(recorder.state == .failed ? .red : .green)
                     Text(useBLEForCapture && recorder.state == .idle && recorder.bleReceivedFrames == nil
                          ? "通过蓝牙直连 Mac" : recorder.message)
@@ -51,10 +63,12 @@ struct ContentView: View {
                     Toggle("蓝牙传输", isOn: $useBLEForCapture)
                         .disabled(recorder.busy)
                         .accessibilityHint("关闭时使用 Wi-Fi")
+                    #if DEBUG
                     if !useBLEForCapture {
                         Button("测试连接") { recorder.probe() }.disabled(recorder.busy)
                         Toggle("只检查麦克风", isOn: $recorder.localOnly).font(.caption2).disabled(recorder.busy)
                         Picker("分片", selection: $recorder.batchMS) {
+                            Text("200ms").tag(200)
                             Text("250ms").tag(250); Text("500ms").tag(500); Text("1000ms").tag(1000)
                         }.disabled(recorder.busy)
                         Text(String(format: "%.1f秒 · 已收%d片\n排队%.1fs · RTT%.0fms", recorder.seconds, recorder.received, recorder.queuedSeconds, recorder.rtt)).font(.caption2)
@@ -62,6 +76,7 @@ struct ContentView: View {
                     if let ms = recorder.firstAckMS {
                         Text(String(format: "首确认%.0fms · 峰值排队%.1fs", ms, recorder.queueHighWater)).font(.caption2)
                     }
+                    #endif
                     if !useBLEForCapture {
                         Text("HTTP未加密 · 仅测试句").font(.caption2).foregroundStyle(.secondary)
                     }
