@@ -176,7 +176,7 @@ def bluetooth_failures(runs):
             "promptedForSpeech": "ready_for_speech" in events,
             "canSendWithoutResponse": details.get("canSendWithoutResponse"),
         }
-        for key in ("preparationAttempts", "writeReadyCallbacks"):
+        for key in ("preparationAttempts", "writeReadyCallbacks", "pendingWriteBlockedMs"):
             value = details.get(key)
             if isinstance(value, str) and value.isdecimal():
                 row[key] = int(value)

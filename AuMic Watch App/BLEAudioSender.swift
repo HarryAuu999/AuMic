@@ -51,7 +51,10 @@ import Foundation
     private var progress = BLEProgress()
     private var acknowledgedFrames: Int { progress.acknowledgedFrames }
     private var progressReads = 0
+    #if DEBUG
     private var writeReadyCallbacks = 0
+    private var writeBlockedSince: ContinuousClock.Instant?
+    #endif
     private var pendingStop = false
     private var stoppedAt: ContinuousClock.Instant?
     private var peakQueueFrames = 0
@@ -69,6 +72,9 @@ import Foundation
         #if DEBUG
         details["canSendWithoutResponse"] = peripheral.map { String($0.canSendWriteWithoutResponse) }
         details["writeReadyCallbacks"] = String(writeReadyCallbacks)
+        if let writeBlockedSince {
+            details["pendingWriteBlockedMs"] = String(BLEAudioWire.milliseconds(writeBlockedSince.duration(to: .now)))
+        }
         #endif
         details.merge([
             "capturedFrames": String(capturedFrames),
@@ -242,8 +248,10 @@ import Foundation
         if progress.lastAdvance.duration(to: now) > .seconds(timeout) {
             throw ProtocolFailure(504, "Mac 超过 \(timeout) 秒没有确认蓝牙音频")
         }
-        // Read only when confirmations stall. Older Mac builds are notify-only.
-        if ready, !complete, let peripheral, let status, status.properties.contains(.read),
+        // The receiver can only confirm frames already handed to Core Bluetooth.
+        // A local write backlog with no outstanding receipt needs no status read.
+        if sentFrames > acknowledgedFrames, ready, !complete,
+           let peripheral, let status, status.properties.contains(.read),
            peripheral.state == .connected, progress.shouldRead(at: now) {
             progressReads += 1
             peripheral.readValue(for: status)
@@ -283,11 +291,22 @@ import Foundation
                 pending.removeFirst(count)
                 if pending.isEmpty { pending = Data() }
                 sentFrames += count / 2
+                #if DEBUG
+                writeBlockedSince = nil
+                #endif
             } catch {
                 failure = error
                 return
             }
         }
+        #if DEBUG
+        let hasSendableAudio = pending.count >= maxPCMBytes || (!pending.isEmpty && stoppedAt != nil)
+        if hasSendableAudio && !peripheral.canSendWriteWithoutResponse {
+            if writeBlockedSince == nil { writeBlockedSince = .now }
+        } else {
+            writeBlockedSince = nil
+        }
+        #endif
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
