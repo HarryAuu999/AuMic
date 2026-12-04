@@ -174,3 +174,12 @@ private func request(_ body: Data = Data()) -> Data {
     #expect(rms(samples[18400..<19200]) > 0.12) // final 50ms survives draining
     #expect(rms(samples[8000..<8800]) < 0.0001)
 }
+
+@Test func bluetoothSpeechPromptWaitsForAHealthyStartupQueue() {
+    #expect(!BLEProgress.readyForSpeech(acknowledgedFrames: 0, queuedFrames: 1360))
+    // Replay the first receipt and the following sample of the failed startup.
+    #expect(!BLEProgress.readyForSpeech(acknowledgedFrames: 4020, queuedFrames: 21996))
+    #expect(!BLEProgress.readyForSpeech(acknowledgedFrames: 4020, queuedFrames: 31601))
+    #expect(BLEProgress.readyForSpeech(acknowledgedFrames: 4020, queuedFrames: 6030))
+    #expect(BLEProgress.readyForSpeech(acknowledgedFrames: 24000, queuedFrames: 16000))
+}

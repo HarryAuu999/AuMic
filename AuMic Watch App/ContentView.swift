@@ -52,7 +52,7 @@ struct ContentView: View {
         } else {
             ScrollView {
                 VStack(spacing: 9) {
-                    Text("AuMic · 35").font(.headline)
+                    Text("AuMic · 36").font(.headline)
                     Text(recorder.state.rawValue).foregroundStyle(recorder.state == .failed ? .red : .green)
                     Text(useBLEForCapture && recorder.state == .idle && recorder.bleReceivedFrames == nil
                          ? "通过蓝牙直连 Mac" : recorder.message)

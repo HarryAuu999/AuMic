@@ -285,6 +285,7 @@ import AuMicCore
                 #if DEBUG
                 var nextBLEProgressSample = ContinuousClock.now
                 #endif
+                var bleReadyForSpeech = false
                 for try await buffer in stream {
                     try Task.checkCancellation()
                     guard lifecycle.isCurrent(run) else { return }
@@ -298,7 +299,7 @@ import AuMicCore
                     }
                     // Keep all startup PCM. Signal readiness only after actual converted input
                     // has accumulated 200ms, rather than immediately after engine.start().
-                    let audioConfirmed = onlyLocal || (useBluetooth ? (bleReceivedFrames ?? 0) > 0 : received > 0)
+                    let audioConfirmed = onlyLocal || (useBluetooth ? bleReadyForSpeech : received > 0)
                     if !readyToSpeak, seconds >= 0.2, state == .recording, audioConfirmed {
                         readyToSpeak = true
                         if useBluetooth { message = "可以讲话 · 蓝牙直连 Mac" }
@@ -320,6 +321,7 @@ import AuMicCore
                             trace("first_transport_ack", run: run)
                         }
                         bleReceivedFrames = status.receivedFrames
+                        bleReadyForSpeech = status.readyForSpeech
                         queuedSeconds = Double(status.queuedFrames) / 16000
                         bleDiagnostics = status.diagnostics
                         #if DEBUG

@@ -12,6 +12,7 @@ import Foundation
     struct Snapshot: Sendable {
         let receivedFrames: Int
         let queuedFrames: Int
+        let readyForSpeech: Bool
         let highWaterFrames: Int
         let stopToAckMS: Int
         let receiverSessionID: String?
@@ -50,6 +51,7 @@ import Foundation
     private var progress = BLEProgress()
     private var acknowledgedFrames: Int { progress.acknowledgedFrames }
     private var progressReads = 0
+    private var writeReadyCallbacks = 0
     private var pendingStop = false
     private var stoppedAt: ContinuousClock.Instant?
     private var peakQueueFrames = 0
@@ -57,11 +59,17 @@ import Foundation
     private var cacheKey: String { "AuMicReceiverPeripheral.\(service.uuidString)" }
     private var queuedFrames: Int { capturedFrames - acknowledgedFrames }
     var snapshot: Snapshot {
-        Snapshot(receivedFrames: acknowledgedFrames, queuedFrames: queuedFrames, highWaterFrames: peakQueueFrames,
+        Snapshot(receivedFrames: acknowledgedFrames, queuedFrames: queuedFrames,
+                 readyForSpeech: BLEProgress.readyForSpeech(acknowledgedFrames: acknowledgedFrames, queuedFrames: queuedFrames),
+                 highWaterFrames: peakQueueFrames,
                  stopToAckMS: stopToAckMS, receiverSessionID: receiverSessionID, diagnostics: diagnostics)
     }
     var diagnostics: [String: String] {
         var details = connectionTimings
+        #if DEBUG
+        details["canSendWithoutResponse"] = peripheral.map { String($0.canSendWriteWithoutResponse) }
+        details["writeReadyCallbacks"] = String(writeReadyCallbacks)
+        #endif
         details.merge([
             "capturedFrames": String(capturedFrames),
             "submittedFrames": String(sentFrames),
@@ -416,6 +424,10 @@ import Foundation
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral else { return }
+        #if DEBUG
+        writeReadyCallbacks += 1
+        #endif
         pump()
     }
 }

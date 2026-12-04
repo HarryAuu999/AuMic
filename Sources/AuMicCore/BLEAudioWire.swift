@@ -10,6 +10,11 @@ public struct BLEProgress: Sendable {
 
     public init() {}
 
+    /// A delayed receipt for a few startup packets does not establish usable throughput.
+    public static func readyForSpeech(acknowledgedFrames: Int, queuedFrames: Int) -> Bool {
+        acknowledgedFrames > 0 && queuedFrames <= CaptureLimits.sampleRate
+    }
+
     public mutating func beginWaiting(at now: ContinuousClock.Instant) {
         lastAdvance = now
     }
