@@ -150,7 +150,8 @@ final class HTTPServer: @unchecked Sendable {
     private var feedback = ""
     private var saveDiagnostics: Bool
     private let forceTimingTrace = CommandLine.arguments.contains("--trace-timing")
-    private let shortDictationBuffer = CommandLine.arguments.contains("--d-short-buffer")
+    private let shortBufferOnBothTransports: Bool
+    private let shortBufferOnBluetooth: Bool
     private let bluetooth = BLEAudioReceiver()
     private let archiveQueue: DispatchQueue
     private let store: SessionStore
@@ -166,9 +167,12 @@ final class HTTPServer: @unchecked Sendable {
          settings: ReceiverDictationSettings = ReceiverDictationSettings(),
          inputUID: String = InputDevices.inputUID, endpoint: DictationEndpoint? = nil,
          inputMode: InputMode? = nil, outputs: LiveOutputs? = nil,
+         playbackBufferArguments: [String] = CommandLine.arguments,
          queue: DispatchQueue = DispatchQueue(label: "AuMic.receiver"),
          update: @escaping @Sendable (ReceiverSnapshot) -> Void) throws {
         self.queue = queue
+        shortBufferOnBothTransports = playbackBufferArguments.contains("--d-short-buffer")
+        shortBufferOnBluetooth = playbackBufferArguments.contains("--ble-short-buffer")
         self.managed = managed
         self.switchInputPerRecording = switchInputPerRecording
         self.saveDiagnostics = saveDiagnostics
@@ -732,7 +736,8 @@ final class HTTPServer: @unchecked Sendable {
             }
             return result
         }
-        live?.configurePlayback(id: result.sessionID, dictation: automatic, shortBuffer: shortDictationBuffer)
+        let shortBuffer = shortBufferOnBothTransports || (bluetooth && shortBufferOnBluetooth)
+        live?.configurePlayback(id: result.sessionID, dictation: automatic, shortBuffer: shortBuffer)
         if automatic {
             feedback = ""
         }

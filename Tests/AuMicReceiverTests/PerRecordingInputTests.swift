@@ -51,7 +51,8 @@ private final class RecordingFixture {
     let playback = ControlledPlayback()
     let server: HTTPServer
 
-    init(requireInputBeforeOutput: Bool = false, switchInputPerRecording: Bool = true, saveDiagnostics: Bool = false) throws {
+    init(requireInputBeforeOutput: Bool = false, switchInputPerRecording: Bool = true, saveDiagnostics: Bool = false,
+         automatic: Bool = true, playbackBufferArguments: [String] = []) throws {
         let state = state
         let target = InputDevices.inputUID
         let client = DictationAudioClient(object: 41, pid: 42)
@@ -94,7 +95,9 @@ private final class RecordingFixture {
         server = try HTTPServer(host: "127.0.0.1", port: 18766, token: "fixture",
                                 directory: directory.appendingPathComponent("recordings"), managed: true,
                                 saveDiagnostics: saveDiagnostics, switchInputPerRecording: switchInputPerRecording,
-                                endpoint: endpoint, inputMode: mode, outputs: outputs, queue: queue) { update in
+                                settings: ReceiverDictationSettings(automatic: automatic), endpoint: endpoint,
+                                inputMode: mode, outputs: outputs, playbackBufferArguments: playbackBufferArguments,
+                                queue: queue) { update in
             state.snapshot.withLock { $0 = update }
         }
     }
@@ -141,6 +144,29 @@ private final class RecordingFixture {
         } while ContinuousClock.now < deadline
         throw ProtocolFailure(504, "fixture did not reach expected state")
     }
+}
+
+@Test(arguments: [false, true], [false, true])
+func bluetoothShortBufferTrialLeavesWiFiAtDefault(bluetooth: Bool, trialEnabled: Bool) throws {
+    let fixture = try RecordingFixture(switchInputPerRecording: false, automatic: false,
+                                       playbackBufferArguments: trialEnabled ? ["--ble-short-buffer"] : [])
+    fixture.server.prepareManualInput()
+    fixture.queue.sync {}
+    let pcm = Data(repeating: 1, count: 6400)
+
+    if bluetooth {
+        try fixture.queue.sync {
+            let run = try fixture.server.beginBLE(lowLatencyRequested: false)
+            try run.recording.append(offset: 0, payload: pcm)
+        }
+    } else {
+        let id = try fixture.create()
+        _ = try fixture.request("/v1/sessions/\(id)/chunks/0", body: pcm,
+                                headers: ["X-Start-Frame": "0", "X-Frame-Count": "3200"])
+    }
+
+    #expect((fixture.playback.scheduled > 0) == (bluetooth && trialEnabled))
+    #expect(fixture.signals == [InputDevices.inputUID])
 }
 
 @Test(arguments: [false, true]) func manuallyEnteringModeSwitchesOnceAndKeepsWatchDictationForBothTransports(saveDiagnostics: Bool) async throws {
