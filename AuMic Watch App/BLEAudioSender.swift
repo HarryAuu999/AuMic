@@ -29,6 +29,12 @@ import Foundation
     private var connectionTimings: [String: String] = [:]
     private var quickConnectDeadline: ContinuousClock.Instant?
     private var standbyExpiry: Task<Void, Never>?
+    private static let standbySeconds: Int = {
+        #if DEBUG
+        if CommandLine.arguments.contains("--ble-standby-40s") { return 40 }
+        #endif
+        return 20
+    }()
     // The app has one configured receiver. Give a failed cached route time to recover.
     private static var retryCachedReceiverAfter: ContinuousClock.Instant?
     private let useCachedReceiver = CommandLine.arguments.contains("--ble-cached-connect") &&
@@ -85,8 +91,11 @@ import Foundation
     /// Prepare the radio link only. The recording request belongs to an explicit start.
     func prepareStandby() async throws {
         try await prepareLink(until: .now.advanced(by: .seconds(4)))
+        #if DEBUG
+        connectionTimings["standbySeconds"] = String(Self.standbySeconds)
+        #endif
         standbyExpiry = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            do { try await Task.sleep(for: .seconds(Self.standbySeconds)) } catch { return }
             self?.cancel()
         }
     }
