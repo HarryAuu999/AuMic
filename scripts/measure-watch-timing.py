@@ -205,6 +205,8 @@ def combined_report(runs, receiver=None, mac_timings=None):
         ble_details = first.get("ble_complete", {}).get("details", {})
         if route := ble_details.get("connectionRoute"):
             row["bleConnectionRoute"] = route
+        # The flag is sampled when connect() runs, after awaiting a standby
+        # task. Align the subscription with the button event separately.
         prepared = ble_details.get("usedPreparedLink")
         if prepared in ("true", "false"):
             row["bleUsedPreparedLink"] = prepared == "true"
@@ -214,6 +216,15 @@ def combined_report(runs, receiver=None, mac_timings=None):
         }
         if "subscribedMs" in stages:
             row["bleLinkPreparationMs"] = stages["subscribedMs"]
+            # Both quantities use the Watch clock. The transport_ready event
+            # follows the sender's acknowledgement by the actor handoff.
+            acknowledged_ms = stages.get("beginAcknowledgedMs")
+            transport_ms = timings.get("transportReadyMs")
+            subscribed_ms = stages["subscribedMs"]
+            if transport_ms is not None and acknowledged_ms is not None and acknowledged_ms >= subscribed_ms:
+                row["bleEstimatedSubscriptionRelativeToStartMs"] = round(
+                    transport_ms - (acknowledged_ms - subscribed_ms), 1
+                )
         for name, begin, end in (
             ("bleBeginRoundTripMs", "beginSentMs", "beginAcknowledgedMs"),
             ("bleFirstAudioRoundTripMs", "firstAudioSentMs", "firstAudioConfirmedMs"),
