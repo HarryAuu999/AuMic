@@ -24,7 +24,7 @@ private final class PlaybackStub: PlaybackDevice {
     let device = PlaybackStub()
     let outputs = LiveOutputs(deviceUID: "fixture") { _, _ in device }
     let output = try outputs.create(id: "voice")
-    outputs.prepareForDictation(id: "voice", shortBuffer: true)
+    outputs.configurePlayback(id: "voice", dictation: true, shortBuffer: true)
     let pcm = Data([0, 32, 0, 16])
     try output.append(PCMChunk(sequence: 0, startFrame: 0, data: pcm))
     try output.finish()
@@ -44,7 +44,7 @@ private final class PlaybackStub: PlaybackDevice {
     let device = PlaybackStub()
     let outputs = LiveOutputs(deviceUID: "fixture") { _, _ in device }
     let output = try outputs.create(id: "voice")
-    outputs.prepareForDictation(id: "voice", shortBuffer: true)
+    outputs.configurePlayback(id: "voice", dictation: true, shortBuffer: true)
     try output.append(PCMChunk(sequence: 0, startFrame: 0, data: Data(repeating: 1, count: 6400)))
     #expect(device.samples.isEmpty)
     outputs.setPlaybackAllowed(true, id: "voice")
@@ -56,7 +56,7 @@ private final class PlaybackStub: PlaybackDevice {
     let device = PlaybackStub()
     let outputs = LiveOutputs(deviceUID: "fixture") { _, _ in device }
     let output = try outputs.create(id: "voice")
-    outputs.prepareForDictation(id: "voice", shortBuffer: shortBuffer)
+    outputs.configurePlayback(id: "voice", dictation: true, shortBuffer: shortBuffer)
     try output.append(PCMChunk(sequence: 0, startFrame: 0, data: Data(repeating: 1, count: 6400)))
     #expect(device.completions.isEmpty)
     outputs.setPlaybackAllowed(true, id: "voice")
@@ -67,6 +67,16 @@ private final class PlaybackStub: PlaybackDevice {
     let afterStall = try #require(outputs.snapshots.last)
     #expect(afterStall.playedFrames == (shortBuffer ? 3200 : 0))
     #expect(afterStall.underrunEpisodes == (shortBuffer ? 1 : 0))
+}
+
+@Test(arguments: [false, true]) func continuousInputUsesSelectedBufferWithoutDictation(short: Bool) throws {
+    let device = PlaybackStub()
+    let outputs = LiveOutputs(deviceUID: "fixture") { _, _ in device }
+    let output = try outputs.create(id: "voice")
+    outputs.configurePlayback(id: "voice", dictation: false, shortBuffer: short)
+    try output.append(PCMChunk(sequence: 0, startFrame: 0, data: Data(repeating: 1, count: 6400)))
+    for played in device.completions { played() }
+    #expect(outputs.snapshots.last?.playedFrames == (short ? 3200 : 0))
 }
 
 @Test func eachPlaybackDeviceStopsAfterDrainAndHistoryStaysBounded() throws {

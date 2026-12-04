@@ -252,10 +252,10 @@ final class LivePCMOutput: PCMConsumer {
         }
     }
 
-    func prepareForDictation(shortBuffer: Bool) {
-        padTail = true
+    func configurePlayback(dictation: Bool, shortBuffer: Bool) {
+        padTail = dictation
         state.value.withLock {
-            $0.progress.playbackAllowed = false
+            $0.progress.playbackAllowed = !dictation
             if shortBuffer { $0.progress.minimumStartFrames = CaptureLimits.sampleRate / 5 }
         }
     }
@@ -344,8 +344,8 @@ final class LiveOutputs {
         guard let active, active.id == id else { throw ProtocolFailure(503, "本段的虚拟音频输出未就绪") }
         try active.output.validateDevice()
     }
-    func prepareForDictation(id: String, shortBuffer: Bool) {
-        if let active, active.id == id { active.output.prepareForDictation(shortBuffer: shortBuffer) }
+    func configurePlayback(id: String, dictation: Bool, shortBuffer: Bool) {
+        if let active, active.id == id { active.output.configurePlayback(dictation: dictation, shortBuffer: shortBuffer) }
     }
     func cancel(id: String) {
         if let active, active.id == id { active.output.cancel() }

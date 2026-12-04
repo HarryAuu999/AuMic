@@ -732,8 +732,8 @@ final class HTTPServer: @unchecked Sendable {
             }
             return result
         }
+        live?.configurePlayback(id: result.sessionID, dictation: automatic, shortBuffer: shortDictationBuffer)
         if automatic {
-            live?.prepareForDictation(id: result.sessionID, shortBuffer: shortDictationBuffer)
             feedback = ""
         }
         publish("会话已创建，等待音频")
