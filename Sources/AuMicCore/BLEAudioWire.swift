@@ -1,6 +1,21 @@
 import CryptoKit
 import Foundation
 
+/// Retry service discovery before any recording request has been written.
+public enum BLELinkPreparation {
+    public static func prepare(until deadline: ContinuousClock.Instant,
+                               isolation: isolated (any Actor)? = #isolation,
+                               attempt: (ContinuousClock.Instant) async throws -> Void) async throws {
+        let firstDeadline = min(deadline, ContinuousClock.now.advanced(by: .seconds(4)))
+        do {
+            try await attempt(firstDeadline)
+        } catch let error as ProtocolFailure where error.status == 504 && ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            try await attempt(deadline)
+        }
+    }
+}
+
 /// Cumulative receipts can arrive from a notification or an explicit GATT read.
 public struct BLEProgress: Sendable {
     public private(set) var acknowledgedFrames = 0

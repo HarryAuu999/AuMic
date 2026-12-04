@@ -112,7 +112,29 @@ import Foundation
         standbyExpiry?.cancel()
         standbyExpiry = nil
         let wasPrepared = hasSubscribedLink
-        try await prepareLink(until: deadline)
+        #if DEBUG
+        var attempts = 0
+        var timedOutStage: String?
+        #endif
+        try await BLELinkPreparation.prepare(until: deadline) { attemptDeadline in
+            #if DEBUG
+            attempts += 1
+            defer {
+                connectionTimings["preparationAttempts"] = String(attempts)
+                connectionTimings["firstPreparationTimeoutStage"] = timedOutStage
+            }
+            #endif
+            do {
+                try await prepareLink(until: attemptDeadline)
+            } catch {
+                #if DEBUG
+                if attempts == 1, (error as? ProtocolFailure)?.status == 504 {
+                    timedOutStage = connectionStage
+                }
+                #endif
+                throw error
+            }
+        }
         try Task.checkCancellation()
         guard .now < deadline, let peripheral, let stream else {
             throw ProtocolFailure(504, "蓝牙准备超时")
@@ -329,7 +351,7 @@ import Foundation
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard central === self.central, peripheral === self.peripheral else { return }
-        // Service discovery and subscription use the overall handshake deadline.
+        // The caller bounds service discovery and subscription; the cache timer only covers connecting.
         quickConnectDeadline = nil
         connectionStage = "discover"
         markConnection("peripheralConnectedMs")

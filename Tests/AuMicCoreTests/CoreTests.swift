@@ -183,3 +183,48 @@ private func request(_ body: Data = Data()) -> Data {
     #expect(BLEProgress.readyForSpeech(acknowledgedFrames: 4020, queuedFrames: 6030))
     #expect(BLEProgress.readyForSpeech(acknowledgedFrames: 24000, queuedFrames: 16000))
 }
+
+@Test func bluetoothPreparationRetriesOneTimeoutWithinOriginalDeadline() async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+    var deadlines: [ContinuousClock.Instant] = []
+    try await BLELinkPreparation.prepare(until: deadline) { attemptDeadline in
+        deadlines.append(attemptDeadline)
+        if deadlines.count == 1 { throw ProtocolFailure(504, "fixture discovery stalled") }
+    }
+    #expect(deadlines.count == 2)
+    #expect(deadlines.first.map { $0 < deadline } == true)
+    #expect(deadlines.last == deadline)
+}
+
+@Test func bluetoothPreparationDoesNotRetryRejectionOrCancellation() async {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+    var rejectedAttempts = 0
+    await #expect(throws: ProtocolFailure.self) {
+        try await BLELinkPreparation.prepare(until: deadline) { _ in
+            rejectedAttempts += 1
+            throw ProtocolFailure(503, "fixture Bluetooth unavailable")
+        }
+    }
+    #expect(rejectedAttempts == 1)
+
+    var cancelledAttempts = 0
+    await #expect(throws: CancellationError.self) {
+        try await BLELinkPreparation.prepare(until: deadline) { _ in
+            cancelledAttempts += 1
+            throw CancellationError()
+        }
+    }
+    #expect(cancelledAttempts == 1)
+}
+
+@Test func bluetoothPreparationStopsWhenSecondAttemptTimesOut() async {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+    var attempts = 0
+    await #expect(throws: ProtocolFailure.self) {
+        try await BLELinkPreparation.prepare(until: deadline) { _ in
+            attempts += 1
+            throw ProtocolFailure(504, "fixture discovery stalled twice")
+        }
+    }
+    #expect(attempts == 2)
+}

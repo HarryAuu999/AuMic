@@ -161,6 +161,35 @@ def mac_timing_summary(phases):
     return timings
 
 
+def bluetooth_failures(runs):
+    failures = []
+    for run_id, entries in runs.items():
+        events = first_events(entries)
+        start, failure = events.get("start_pressed"), events.get("failed")
+        if not start or not failure or start.get("details", {}).get("transport") != "ble":
+            continue
+        details = failure.get("details", {})
+        row = {
+            "watchRunID": run_id,
+            "reason": details.get("error"),
+            "stage": details.get("connectionStage"),
+            "promptedForSpeech": "ready_for_speech" in events,
+            "canSendWithoutResponse": details.get("canSendWithoutResponse"),
+        }
+        for key in ("preparationAttempts", "writeReadyCallbacks"):
+            value = details.get(key)
+            if isinstance(value, str) and value.isdecimal():
+                row[key] = int(value)
+        counts = [details.get(key) for key in ("capturedFrames", "submittedFrames", "acknowledgedFrames")]
+        if all(isinstance(value, str) and value.isdecimal() for value in counts):
+            captured, submitted, acknowledged = map(int, counts)
+            if 0 <= acknowledged <= submitted <= captured:
+                row["notSubmittedFrames"] = captured - submitted
+                row["submittedWithoutReceiptFrames"] = submitted - acknowledged
+        failures.append(row)
+    return failures
+
+
 def combined_report(runs, receiver=None, mac_timings=None):
     playback = (read_json(receiver / "playback-status.json") or []) if receiver else []
     playback_by_id = {row["sessionID"]: row for row in playback}
@@ -236,7 +265,8 @@ def combined_report(runs, receiver=None, mac_timings=None):
         if mac_timings and (timing := mac_timing_summary(mac_timings.get(sid, {}))):
             row["macTiming"] = timing
         matched.append(row)
-    return {"summary": report(runs), "sessions": matched, "watchCompletionsWithoutSessionID": unmatched}
+    return {"summary": report(runs), "sessions": matched, "watchCompletionsWithoutSessionID": unmatched,
+            "bluetoothFailures": bluetooth_failures(runs)}
 
 
 if __name__ == "__main__":
