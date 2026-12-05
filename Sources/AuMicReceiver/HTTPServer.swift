@@ -74,6 +74,7 @@ struct ReceiverSnapshot: Sendable {
     var feedback = ""
     var busy = false
     var automatic = true
+    var dictationSettingsLocked: Bool { busy || needsRecovery || linkState == .uncertain }
 }
 
 struct ReceiverDictationSettings: Equatable, Sendable {
@@ -172,7 +173,7 @@ final class HTTPServer: @unchecked Sendable {
          update: @escaping @Sendable (ReceiverSnapshot) -> Void) throws {
         self.queue = queue
         shortBufferOnBothTransports = playbackBufferArguments.contains("--d-short-buffer")
-        shortBufferOnBluetooth = playbackBufferArguments.contains("--ble-short-buffer")
+        shortBufferOnBluetooth = !playbackBufferArguments.contains("--ble-standard-buffer")
         self.managed = managed
         self.switchInputPerRecording = switchInputPerRecording
         self.saveDiagnostics = saveDiagnostics
@@ -373,14 +374,17 @@ final class HTTPServer: @unchecked Sendable {
         }
     }
     private func applySettingsIfIdle(playback: [PlaybackSnapshot]) {
-        guard let pendingSettings, !mode.pending, !isBusy(playback: playback) else { return }
+        guard let pendingSettings, !isBusy(playback: playback), !needsInputRecovery,
+              link.state != .uncertain else { return }
         self.pendingSettings = nil
         guard pendingSettings != settings else { return }
         settings = pendingSettings
+        startedTarget = nil
         link = DictationLink(toggle: {})
         if automatic { try? link.arm() }
         feedback = ""
     }
+    private var needsInputRecovery: Bool { mode.pending && (!manualPrepared || link.state == .uncertain) }
     func prepareManualInput() {
         let requested = ContinuousClock.now
         queue.async { [self] in
@@ -558,7 +562,7 @@ final class HTTPServer: @unchecked Sendable {
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             snapshot.prepared = prepared
             snapshot.pending = mode.pending
-            snapshot.needsRecovery = mode.pending && (!manualPrepared || link.state == .uncertain)
+            snapshot.needsRecovery = needsInputRecovery
             snapshot.online = timer != nil
             snapshot.inputUID = uid
             snapshot.linkState = link.state

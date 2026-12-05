@@ -29,18 +29,18 @@ struct ContentView: View {
         #endif
         .onChange(of: useBLEForCapture) { _, enabled in
             recorder.resetTransportStatus()
-            updateBluetoothStandby(enabled && scenePhase == .active)
+            updateBluetoothStandby(enabled, phase: scenePhase)
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             recorder.sceneChanged(phase)
-            updateBluetoothStandby(useBLEForCapture && phase == .active)
+            updateBluetoothStandby(useBLEForCapture, phase: phase)
         }
     }
-    private func updateBluetoothStandby(_ enabled: Bool) {
+    private func updateBluetoothStandby(_ enabled: Bool, phase: ScenePhase) {
         #if DEBUG
         if CommandLine.arguments.contains("--layout-check") { return }
         #endif
-        recorder.setBluetoothStandby(enabled: enabled)
+        recorder.setBluetoothStandby(enabled: enabled, phase: phase)
     }
     @ViewBuilder private var normalContent: some View {
         if recorder.captureInProgress {
@@ -52,7 +52,7 @@ struct ContentView: View {
         } else {
             ScrollView {
                 VStack(spacing: 9) {
-                    Text("AuMic · 38").font(.headline)
+                    Text("AuMic · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")").font(.headline)
                     Text(recorder.state.rawValue).foregroundStyle(recorder.state == .failed ? .red : .green)
                     Text(useBLEForCapture && recorder.state == .idle && recorder.bleReceivedFrames == nil
                          ? "通过蓝牙直连 Mac" : recorder.message)

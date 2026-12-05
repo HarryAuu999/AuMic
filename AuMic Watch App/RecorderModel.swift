@@ -36,8 +36,10 @@ import AuMicCore
     private var worker: Task<Void, Never>?
     private var transport: WatchTransport?
     private var bluetooth: BLEAudioSender?
-    private var bluetoothStandby: Task<BLEAudioSender?, Never>?
+    private var bluetoothStandby: (id: UUID, task: Task<BLEAudioSender?, Never>)?
+    private var bluetoothStandbyMonitor: Task<Void, Never>?
     private var bluetoothStandbyEnabled = false
+    private var bluetoothStandbyCanConnect = false
     private var observers: [NSObjectProtocol] = []
     @Published private var lifecycle = RecordingLifecycle()
     private var watchdog: Task<Void, Never>?
@@ -91,19 +93,50 @@ import AuMicCore
         }
         trace("scene_changed")
     }
-    func setBluetoothStandby(enabled: Bool) {
-        bluetoothStandbyEnabled = enabled && !CommandLine.arguments.contains("--ble-connect-on-demand")
-        if bluetoothStandbyEnabled {
+    func setBluetoothStandby(enabled: Bool, phase: ScenePhase) {
+        // A dimmed watch may still have AuMic in the foreground. Keep the existing
+        // link then, but only scan for a replacement while the app is interactive.
+        bluetoothStandbyEnabled = enabled && phase != .background && !CommandLine.arguments.contains("--ble-connect-on-demand")
+        bluetoothStandbyCanConnect = bluetoothStandbyEnabled && phase == .active
+        if bluetoothStandbyCanConnect {
             prepareBluetoothStandbyIfIdle()
-        } else if let standby = bluetoothStandby {
+            guard bluetoothStandbyMonitor == nil else { return }
+            bluetoothStandbyMonitor = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                    guard let self else { return }
+                    await self.refreshBluetoothStandby()
+                }
+            }
+        } else {
+            bluetoothStandbyMonitor?.cancel()
+            bluetoothStandbyMonitor = nil
+        }
+        if !bluetoothStandbyEnabled {
+            let standby = bluetoothStandby?.task
             bluetoothStandby = nil
-            standby.cancel()
-            Task { await standby.value?.cancel() }
+            standby?.cancel()
+            if let standby { Task { await standby.value?.cancel() } }
         }
     }
-    private func prepareBluetoothStandbyIfIdle() {
-        guard bluetoothStandbyEnabled, !busy, bluetoothStandby == nil else { return }
-        bluetoothStandby = Task {
+    private func refreshBluetoothStandby() async {
+        guard bluetoothStandbyCanConnect, !busy else { return }
+        if let standby = bluetoothStandby {
+            let sender = await standby.task.value
+            let connected = await sender?.hasSubscribedLink == true
+            guard !connected, !Task.isCancelled, bluetoothStandbyCanConnect, !busy,
+                  bluetoothStandby?.id == standby.id else { return }
+            bluetoothStandby = nil
+            await sender?.cancel()
+        }
+        guard !Task.isCancelled else { return }
+        prepareBluetoothStandbyIfIdle()
+    }
+    private func prepareBluetoothStandbyIfIdle(reusing connectedSender: BLEAudioSender? = nil) {
+        guard bluetoothStandbyEnabled, bluetoothStandbyCanConnect || connectedSender != nil,
+              !busy, bluetoothStandby == nil else { return }
+        let task = Task<BLEAudioSender?, Never> {
+            if let connectedSender { return connectedSender }
             let sender = await BLEAudioSender()
             do {
                 try await sender.prepareStandby()
@@ -114,6 +147,7 @@ import AuMicCore
                 return nil
             }
         }
+        bluetoothStandby = (UUID(), task)
     }
     private func trace(_ event: String, run: UUID? = nil, details: [String: String] = [:]) {
         #if DEBUG
@@ -176,7 +210,7 @@ import AuMicCore
     }
 
     private func connectBluetooth(run: UUID, until deadline: ContinuousClock.Instant) async throws -> BLEAudioSender {
-        let standby = bluetoothStandby
+        let standby = bluetoothStandby?.task
         bluetoothStandby = nil
         let prepared = await withTaskCancellationHandler {
             await standby?.value
@@ -347,11 +381,16 @@ import AuMicCore
                 try Task.checkCancellation()
                 guard lifecycle.isCurrent(run) else { return }
                 seconds += Double(tail.count / 2) / 16000
+                var reusableBluetooth: BLEAudioSender?
                 if let ble {
                     try await ble.enqueue(tail, stoppedAt: finishDeadline?.stoppedAt)
                     let status = try await ble.finish()
                     receiverSessionID = status.receiverSessionID
-                    await ble.cancel()
+                    if bluetoothStandbyEnabled, await ble.returnToStandby(), bluetoothStandbyEnabled {
+                        reusableBluetooth = ble
+                    } else {
+                        await ble.cancel()
+                    }
                     guard lifecycle.isCurrent(run) else { return }
                     bleReceivedFrames = status.receivedFrames
                     queuedSeconds = 0
@@ -377,7 +416,7 @@ import AuMicCore
                 if let receiverSessionID { diagnostics["receiverSessionID"] = receiverSessionID }
                 trace("completed", run: run, details: diagnostics)
                 transport = nil; worker = nil
-                if useBluetooth { prepareBluetoothStandbyIfIdle() }
+                if useBluetooth { prepareBluetoothStandbyIfIdle(reusing: reusableBluetooth) }
             } catch {
                 if let bluetooth, lifecycle.isCurrent(run) {
                     let details = await bluetooth.diagnostics
@@ -492,6 +531,7 @@ import AuMicCore
                 await ble?.abort()
                 await client?.abort()
                 aborting = false
+                prepareBluetoothStandbyIfIdle()
             }
         }
         deactivateAudio()
@@ -521,6 +561,7 @@ import AuMicCore
                 await ble?.abort()
                 await client?.abort()
                 aborting = false
+                prepareBluetoothStandbyIfIdle()
             }
         }
         deactivateAudio()

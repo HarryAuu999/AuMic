@@ -127,7 +127,13 @@ struct AuMicReceiverApp: App {
         ReceiverDictationSettings(automatic: linkDictation, shortcut: option, bringForward: bringForward)
     }
     private var automatic: Bool { model.snapshot.automatic }
-    private var settingsLocked: Bool { model.snapshot.busy || model.snapshot.pending }
+    private var settingsLocked: Bool { model.snapshot.dictationSettingsLocked }
+    private var automaticControl: Binding<Bool> {
+        Binding(get: { linkDictation }, set: { enabled in
+            linkDictation = enabled
+            model.configureDictation(dictationSettings)
+        })
+    }
     private var inputName: String {
         switch model.snapshot.inputUID {
         case InputDevices.inputUID: "BlackHole 2ch"
@@ -235,13 +241,16 @@ struct AuMicReceiverApp: App {
                 }
             }.padding(24).frame(minWidth: 620, minHeight: detailsOpen ? 700 : 340)
             .onChange(of: saveDiagnostics) { _, enabled in model.setSaveDiagnostics(enabled) }
-            .onChange(of: dictationSettings) { _, settings in model.configureDictation(settings) }
+            .onChange(of: option) { _, _ in model.configureDictation(dictationSettings) }
+            .onChange(of: bringForward) { _, _ in model.configureDictation(dictationSettings) }
             .toolbar { Button("设置") { settingsOpen = true } }
             .sheet(isPresented: $settingsOpen) {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("设置").font(.title2.bold())
-                    Toggle("由手表自动控制 Codex 听写", isOn: $linkDictation)
+                    Toggle("由手表自动控制 Codex 听写", isOn: automaticControl)
                         .disabled(settingsLocked)
+                    Text("一段录音结束后，可直接切换。手表收音模式会保持开启。")
+                        .font(.callout).foregroundStyle(.secondary)
                     if linkDictation {
                         Text("在手表收音模式中，手表开始和停止采集时会控制 Codex 听写。")
                             .font(.callout).foregroundStyle(.secondary)
@@ -285,6 +294,10 @@ struct AuMicReceiverApp: App {
                 .disabled(model.snapshot.prepared
                           ? model.snapshot.busy || model.snapshot.needsRecovery
                           : !canEnterMode)
+
+                Toggle("手表控制 Codex 听写", isOn: automaticControl)
+                    .toggleStyle(.switch)
+                    .disabled(settingsLocked)
 
                 LabeledContent("Mac 当前输入", value: inputName)
                     .font(.callout)

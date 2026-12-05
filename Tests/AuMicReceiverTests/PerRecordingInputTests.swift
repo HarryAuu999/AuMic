@@ -147,9 +147,9 @@ private final class RecordingFixture {
 }
 
 @Test(arguments: [false, true], [false, true])
-func bluetoothShortBufferTrialLeavesWiFiAtDefault(bluetooth: Bool, trialEnabled: Bool) throws {
+func bluetoothShortBufferDefaultLeavesWiFiUnchanged(bluetooth: Bool, rollback: Bool) throws {
     let fixture = try RecordingFixture(switchInputPerRecording: false, automatic: false,
-                                       playbackBufferArguments: trialEnabled ? ["--ble-short-buffer"] : [])
+                                       playbackBufferArguments: rollback ? ["--ble-standard-buffer"] : [])
     fixture.server.prepareManualInput()
     fixture.queue.sync {}
     let pcm = Data(repeating: 1, count: 6400)
@@ -165,8 +165,47 @@ func bluetoothShortBufferTrialLeavesWiFiAtDefault(bluetooth: Bool, trialEnabled:
                                 headers: ["X-Start-Frame": "0", "X-Frame-Count": "3200"])
     }
 
-    #expect((fixture.playback.scheduled > 0) == (bluetooth && trialEnabled))
+    #expect((fixture.playback.scheduled > 0) == (bluetooth && !rollback))
     #expect(fixture.signals == [InputDevices.inputUID])
+}
+
+@Test func switchingCodexControlBetweenRecordingsKeepsWatchInputUntilExit() async throws {
+    let fixture = try RecordingFixture(switchInputPerRecording: false)
+    fixture.server.prepareManualInput()
+    fixture.queue.sync {}
+    #expect(fixture.state.snapshot.withLock { $0.prepared && !$0.dictationSettingsLocked })
+
+    let auto = try fixture.create()
+    try fixture.sendAudio(id: auto)
+    try await fixture.waitFor { fixture.link == .requested }
+    #expect(try !fixture.stop(id: auto))
+    fixture.server.configureDictation(ReceiverDictationSettings(automatic: false))
+    fixture.queue.sync {}
+    #expect(fixture.state.snapshot.withLock { $0.automatic && $0.dictationSettingsLocked })
+    fixture.playback.playTail()
+    try await fixture.waitFor { try fixture.stop(id: auto) }
+    #expect(fixture.state.snapshot.withLock { !$0.automatic && $0.prepared && !$0.dictationSettingsLocked })
+
+    let manual = try fixture.create()
+    try fixture.sendAudio(id: manual)
+    #expect(try !fixture.stop(id: manual))
+    fixture.playback.playTail()
+    try await fixture.waitFor { try fixture.stop(id: manual) }
+    #expect(fixture.signals == [InputDevices.inputUID, "start", "stop"])
+
+    fixture.server.configureDictation(ReceiverDictationSettings(automatic: true))
+    fixture.queue.sync {}
+    #expect(fixture.state.snapshot.withLock { $0.automatic && $0.prepared })
+    let next = try fixture.create()
+    try fixture.sendAudio(id: next)
+    try await fixture.waitFor { fixture.link == .requested }
+    #expect(try !fixture.stop(id: next))
+    fixture.playback.playTail()
+    try await fixture.waitFor { try fixture.stop(id: next) }
+    fixture.server.exitMode()
+    fixture.queue.sync {}
+    #expect(fixture.state.snapshot.withLock { !$0.prepared && !$0.pending })
+    #expect(fixture.signals == [InputDevices.inputUID, "start", "stop", "start", "stop", "original"])
 }
 
 @Test(arguments: [false, true]) func manuallyEnteringModeSwitchesOnceAndKeepsWatchDictationForBothTransports(saveDiagnostics: Bool) async throws {

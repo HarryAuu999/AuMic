@@ -349,3 +349,12 @@ build 36 真机短测 `FA3603F0`。Mac 0.4.34，自动联动、默认缓冲。�
 沿用同一手表 App 标识与日常配置。build 38 原位安装并从手表清单读回。Debug 快照 `Documents/AuMicDiagnostics/latest-ble-failure.json` 原子保存最近一次 BLE 失败，只含事件、build 和收发时序元数据。普通事件或 Wi-Fi 失败不覆盖它。替身验证两段滚动日志均淘汰原始事件后，仍能读回 BLE 快照；下一次 BLE 失败替换旧快照。准备阶段记录与失败回执仍在控制日志。待真机失败时由研发经现有开发配对从同一容器取回快照，并按需读取 `controls.jsonl` 及 `controls.previous.jsonl`。已验签的 build 37 原包作为回退。本轮没有启动录音。
 
 升级后用现有开发配对读回手表容器的控制日志，2,061 条记录可解析。最新失败快照已通过临时目录验证，build 38 尚无新的真机故障快照。
+
+### 2026-12-06 · Mac 0.4.35 与 Watch build 39
+
+产品决定暂缓定位录音中蓝牙中断，默认 BLE 预缓冲 200 毫秒、Wi-Fi 1 秒，手表前台待命无固定倒计时。Mac 菜单栏可在两段录音之间切换 Codex 自动启停与手动听写，保留当前的手表收音模式。
+
+- 103 项 Swift 测试通过。测试用虚拟设备覆盖自动、手动、再自动切换期间只切换一次 Mac 输入，播尾音期间仍锁住设置，退出时恢复原输入。已有回归继续覆盖输出丢失、取消、恢复失败后重试、崩溃后恢复与保留用户另选的输入。另用真实 TCP 接收器和合成 PCM 验证 Wi-Fi 上传、取消、尾音及重试。
+- 已签名构建，Watch 发送端用可控的 Core Bluetooth 替身重放。正常终态之后，第二段复用同一个外围设备但以第 0 帧开始。上一段进行过状态补读时保守重连，避免迟到响应影响后续录音。可交互的前台空闲时每隔 5 秒检查本地连接状态，连接健康时不会因此读写蓝牙。放腕变暗时保留已连接的链路并暂停后台重连尝试。离开前台或关闭蓝牙传输即取消空闲待命。真机待命耗电尚未测量。[Apple Watch 常亮状态](https://developer.apple.com/documentation/watchos-apps/designing-your-app-for-the-always-on-state/)
+- Mac 0.4.35 原位安装，配置地址健康检查通过，麦克风恢复记录为空。已验签的 0.4.34 备份在 `.local/foreground-ble/rollback/AuMic.app`。若只需延长播放缓冲，可在一段结束、恢复原输入并退出后，用 `open -a "$HOME/Applications/AuMic.app" --args --ble-standard-buffer` 启动。普通启动恢复 200 毫秒。
+- Watch 39 已签名；首次原位安装被锁屏拦住，仍使用已部署的 38。已验签的 38 原包在 `.local/ble-diagnostics38/products/Debug-watchos/`。本轮未启动真机录音。目标验收为前台停留超过原先 20 秒、录完接着再录，以及最后恢复原输入。实际缩短多少启动等待和吞尾改善仍待真机证据。
