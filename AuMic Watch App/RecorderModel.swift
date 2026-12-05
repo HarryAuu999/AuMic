@@ -122,7 +122,9 @@ import AuMicCore
         let entry = RecordingDiagnostics.Entry(time: Date(), monotonicSeconds: Double(elapsed) / 1000,
             sequence: diagnosticSequence, event: event,
             runID: (run ?? lifecycle.run)?.uuidString, state: state.rawValue,
-            capturedSeconds: seconds, scene: sceneName, details: details)
+            capturedSeconds: seconds, scene: sceneName, details: details.merging([
+                "watchBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+            ]) { current, _ in current })
         Task { await RecordingDiagnostics.shared.append(entry) }
         #endif
     }

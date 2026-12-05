@@ -293,6 +293,7 @@ import Foundation
                 sentFrames += count / 2
                 #if DEBUG
                 writeBlockedSince = nil
+                markConnection("lastAudioSentMs")
                 #endif
             } catch {
                 failure = error
@@ -468,6 +469,7 @@ import Foundation
         guard peripheral === self.peripheral else { return }
         #if DEBUG
         writeReadyCallbacks += 1
+        markConnection("lastWriteReadyCallbackMs")
         #endif
         pump()
     }

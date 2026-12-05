@@ -32,6 +32,10 @@ actor RecordingDiagnostics {
             let data = try JSONEncoder().encode(entry) + Data([10])
             let bytes = UInt64(data.count)
             guard bytes <= Self.segmentBytes else { return }
+            if entry.event == "failed", entry.details["connectionStage"] != nil {
+                // Keep the latest BLE failure after the rolling journal rotates.
+                try data.write(to: directory.appendingPathComponent("latest-ble-failure.json"), options: .atomic)
+            }
             if files.fileExists(atPath: file.path) {
                 let attributes = try files.attributesOfItem(atPath: file.path)
                 let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
