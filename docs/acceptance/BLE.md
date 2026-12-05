@@ -358,3 +358,6 @@ build 36 真机短测 `FA3603F0`。Mac 0.4.34，自动联动、默认缓冲。�
 - 已签名构建，Watch 发送端用可控的 Core Bluetooth 替身重放。正常终态之后，第二段复用同一个外围设备但以第 0 帧开始。上一段进行过状态补读时保守重连，避免迟到响应影响后续录音。可交互的前台空闲时每隔 5 秒检查本地连接状态，连接健康时不会因此读写蓝牙。放腕变暗时保留已连接的链路并暂停后台重连尝试。离开前台或关闭蓝牙传输即取消空闲待命。真机待命耗电尚未测量。[Apple Watch 常亮状态](https://developer.apple.com/documentation/watchos-apps/designing-your-app-for-the-always-on-state/)
 - Mac 0.4.35 原位安装，配置地址健康检查通过，麦克风恢复记录为空。已验签的 0.4.34 备份在 `.local/foreground-ble/rollback/AuMic.app`。若只需延长播放缓冲，可在一段结束、恢复原输入并退出后，用 `open -a "$HOME/Applications/AuMic.app" --args --ble-standard-buffer` 启动。普通启动恢复 200 毫秒。
 - Watch 39 已签名；首次原位安装被锁屏拦住，仍使用已部署的 38。已验签的 38 原包在 `.local/ble-diagnostics38/products/Debug-watchos/`。本轮未启动真机录音。目标验收为前台停留超过原先 20 秒、录完接着再录，以及最后恢复原输入。实际缩短多少启动等待和吞尾改善仍待真机证据。
+
+- 后续无线重试时手表仍在已配对设备列表，但安装报远程服务不可达（CoreDevice 4000），应用清单读回超时。未成功安装，保留同一候选，接线后重试。
+- 后续通过现有配对原位安装成功，从手表应用清单核对同一应用 ID、版本 1.0、构建号 39。设备读回记录保存在本机 `.local/foreground-ble/watch-installed.json`。新版真机录音待测。
