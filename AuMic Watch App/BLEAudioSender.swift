@@ -50,6 +50,7 @@ import Foundation
     #endif
     private var pendingStop = false
     private var stoppedAt: ContinuousClock.Instant?
+    private var finishSentAt: ContinuousClock.Instant?
     private var peakQueueFrames = 0
     private let service = CBUUID(string: BLEAudioWire.service(token: LocalConfig.token))
     private var cacheKey: String { "AuMicReceiverPeripheral.\(service.uuidString)" }
@@ -193,6 +194,8 @@ import Foundation
         }
         guard let peripheral, let stream else { throw ProtocolFailure(503, "蓝牙连接已断开") }
         let metrics = BLEAudioWire.packet(.finish, peakQueueFrames, payload: BLEAudioWire.packet(.finish, millisecondsSinceStop))
+        finishSentAt = .now
+        markConnection("finishSentMs")
         peripheral.writeValue(BLEAudioWire.packet(.finish, capturedFrames, payload: metrics), for: stream, type: .withoutResponse)
         try await wait(until: deadline, description: "Mac 未确认蓝牙尾音") { complete }
         return snapshot
@@ -212,6 +215,7 @@ import Foundation
         progress = BLEProgress()
         pendingStop = false
         stoppedAt = nil
+        finishSentAt = nil
         peakQueueFrames = 0
         stopToAckMS = 0
         connectionStage = "subscribed"
@@ -251,15 +255,15 @@ import Foundation
 
     private func check() throws {
         if let failure { throw failure }
-        guard queuedFrames > 0 else { return }
         let now = ContinuousClock.now
         let timeout = CaptureLimits.bluetoothProgressSeconds
-        if progress.lastAdvance.duration(to: now) > .seconds(timeout) {
+        if queuedFrames > 0 && progress.lastAdvance.duration(to: now) > .seconds(timeout) {
             throw ProtocolFailure(504, "Mac 超过 \(timeout) 秒没有确认蓝牙音频")
         }
-        // The receiver can only confirm frames already handed to Core Bluetooth.
-        // A local write backlog with no outstanding receipt needs no status read.
-        if sentFrames > acknowledgedFrames, ready, !complete,
+        // Even if every frame is confirmed, the terminal result may have been missed.
+        // Give the normal notification time to arrive before polling for it.
+        let waitingForResult = finishSentAt.map { $0.duration(to: now) >= .milliseconds(750) } ?? false
+        if sentFrames > acknowledgedFrames || waitingForResult, ready, !complete,
            let peripheral, let status, status.properties.contains(.read),
            peripheral.state == .connected, progress.shouldRead(at: now) {
             progressReads += 1
@@ -455,6 +459,7 @@ import Foundation
         guard let data = characteristic.value, let packet = try? BLEAudioWire.read(data) else { return }
         switch packet.kind {
         case .progress, .complete:
+            if packet.kind == .complete, finishSentAt == nil { return }
             let firstProgress = progress.acknowledgedFrames == 0 && packet.value > 0
             do { try progress.receive(packet.value, sent: sentFrames, at: .now) }
             catch { failure = error; return }

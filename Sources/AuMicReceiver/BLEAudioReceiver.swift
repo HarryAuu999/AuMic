@@ -15,6 +15,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     private var sender: CBCentral?
     private var transfer: BLEAudioRecording?
     private var pendingStatus: (CBCentral, Data)?
+    private var terminalStatus: [UUID: Data] = [:]
     private var lastReportedFrames = 0
     private let requestLowLatency = !CommandLine.arguments.contains("--ble-system-latency")
     private var recentMetrics: [(String, BLEAudioRecording.Metrics)] = []
@@ -40,6 +41,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         manager = nil
         notify = nil
         pendingStatus = nil
+        terminalStatus.removeAll()
         message = "已关闭蓝牙接收。"
     }
 
@@ -67,6 +69,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         handleDisconnect(reason)
         notify = nil
         pendingStatus = nil
+        terminalStatus.removeAll()
         message = reason
     }
 
@@ -109,8 +112,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
-        guard request.characteristic.uuid == notify?.uuid,
-              request.central.identifier == sender?.identifier, let transfer else {
+        guard request.characteristic.uuid == notify?.uuid else {
             peripheral.respond(to: request, withResult: .readNotPermitted)
             return
         }
@@ -118,13 +120,20 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
             peripheral.respond(to: request, withResult: .invalidOffset)
             return
         }
-        request.value = transfer.progressPacket()
+        let central = request.central.identifier
+        let packet = central == sender?.identifier ? transfer?.progressPacket() : terminalStatus[central]
+        guard let packet else {
+            peripheral.respond(to: request, withResult: .readNotPermitted)
+            return
+        }
+        request.value = packet
         peripheral.respond(to: request, withResult: .success)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
         if sender?.identifier == central.identifier { handleDisconnect("手表蓝牙连接已断开") }
         if pendingStatus?.0.identifier == central.identifier { pendingStatus = nil }
+        terminalStatus.removeValue(forKey: central.identifier)
     }
 
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
@@ -137,6 +146,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         do {
             guard let server else { return false }
             let recording = try server.beginBLE(lowLatencyRequested: requestLowLatency)
+            terminalStatus.removeValue(forKey: central.identifier)
             sessionID = recording.id
             transfer = recording.recording
             sender = central
@@ -243,6 +253,8 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     private func send(_ kind: BLEAudioWire.Kind, frames: Int, to central: CBCentral, payload: Data = Data()) {
         guard let manager, let notify else { return }
         let data = BLEAudioWire.packet(kind, frames, payload: payload)
+        // The same central can read the last terminal result if it missed the notification.
+        if kind == .complete || kind == .failed { terminalStatus[central.identifier] = data }
         pendingStatus = manager.updateValue(data, for: notify, onSubscribedCentrals: [central]) ? nil : (central, data)
     }
 }
