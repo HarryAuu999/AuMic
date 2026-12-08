@@ -1,0 +1,13 @@
+# Apple Watch 开发连接排查
+
+现场为 Xcode 27.2（27B52）、watchOS 27.2.1、iOS 27.2。同一配对此前已成功安装并读回 AuMic build 39。Device Hub 列出了已配对的 Watch，画布显示 `Currently Unavailable`。iPhone 经 USB 正常连到 Mac，Watch 路径仍显示 `localNetwork` 且隧道断开。读取应用数据时，`devicectl` 先报 CoreDevice 4，再报 RemotePairing 1007（`Read EOF` / `SO_NOSIGPIPE`）。失败点在读取开始前的开发连接阶段，具体断开原因待查。现场已试过唤醒、解锁和保持 iPhone 有线连接。短暂关闭 Watch Wi-Fi 后重试，仍报同一个 1007。
+
+Apple 的现行指南说明，从 watchOS 27 起可以在 Device Hub 通过局域网配对，配对时无需伴侣 iPhone 在场，旧版 watchOS 才有伴侣 iPhone 必须插线才能运行 App 的要求。本现场已经发现 Watch，先验证已有连接是否恢复。Xcode 27.2 的发布说明列有 watchOS 27.2 SDK 和 watchOS 10 及以上的真机调试支持，未列出与该现场错误匹配的修复。[Device Hub 指南](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub#Pair-physical-devices-wirelessly-to-your-Mac) · [Xcode 27 发布说明](https://developer.apple.com/documentation/xcode-release-notes/xcode-27-release-notes) · [Xcode 27.2 发布说明](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_2-release-notes)
+
+## 按顺序排查
+
+1. **留一份只读基线。** 在 Device Hub 选中 Watch，记录画布提示及时间。在 Mac 核对 `xcodebuild -version`、`xcode-select -p` 和 `xcrun devicectl list devices`，确认终端和 Device Hub 使用同一套 Xcode。用 `xcrun devicectl device info apps --device '<WATCH_ID>'` 读取应用清单验证开发连接。列出 Watch 只说明设备可见，读出应用清单才说明服务可以访问。随后再用原 app-data 读取命令确认现场记录可取。CoreDevice ID 可以在 Device Hub 的 Info Inspector 底部通过 Edit Visibility 显示。[Apple 命令行工具指南](https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings) · [CoreDevice ID 说明](https://developer.apple.com/documentation/xcode-release-notes/xcode-27-release-notes)
+2. **核对当前使用的局域网路径。** 在 Watch「设置 → Wi-Fi」核对已连网，在 Mac 核对同一可信 Wi-Fi；局域网应允许设备互相访问和 IPv6 本地通信。若目前用的是访客网或有设备隔离，可换一组已知可互通的网络做单变量对照。保留已有配对和 iPhone 连接，退出并重新打开 Xcode 与 Device Hub 后重跑同一读取；仍不可用时，在方便时单独重启一次 Watch 再重复检查，记录哪个动作改变了结果。[Apple Watch Wi-Fi 指南](https://support.apple.com/guide/watch/connect-apple-watch-to-a-wi-fi-network-apdff5efc8fb/watchos) · [Device Hub 指南](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub)
+3. **有网络拦截线索再做短时对照。** 先核对是否确有 VPN 隧道或网络过滤扩展在运行。已知 Mac 开了 HTTP/HTTPS 代理，上一次不同事件曾出现 `utun` 父接口，本次尚未证实二者与故障有关。Apple TN3158 在 Xcode 15 的 USB 场景确认，部分 VPN/PF 会阻断设备链路本地 IPv6。若现场有相应软件且允许暂停，可让其短时暂停，一次只改一项，重跑读取并恢复原设置。关闭代理本身也只能作为独立对照。[Apple TN3158](https://developer.apple.com/documentation/technotes/tn3158-resolving-xcode-15-device-connection-issues)
+
+**仍然失败时**，保留失败时间、各端版本、Device Hub 画布截图、`devicectl` 完整错误及前后对照结果，供研发通过 Feedback Assistant 报告 Xcode 连接问题。Apple DTS 针对 Xcode/watchOS 26 下「Watch 从未出现且开发者模式选项缺失」建议重置 iPhone 的「位置与隐私」，目的是重建信任提示。当前 Watch 已在列表且故障发生在建立会话时，应先用以上检查保留现有配对。若画布后来明确提示缺少信任或开发者模式，再按提示单独处理。[Apple Feedback Assistant](https://developer.apple.com/feedback-assistant/) · [Apple DTS 论坛原帖](https://developer.apple.com/forums/thread/836507)
