@@ -81,7 +81,15 @@ public final class InputMode {
             guard !onlyIfInputChanged else { return false }
             if previous != switchedTo {
                 try select(previous)
-                guard try current() == previous else { throw ProtocolFailure(503, "请重新连接原麦克风，或手动选择输入后重试") }
+                // Core Audio can apply a selection asynchronously. Wait for readback
+                // without repeating the write or dropping the recovery record early.
+                let deadline = ContinuousClock.now.advanced(by: .milliseconds(500))
+                var actual = try current()
+                while actual == switchedTo, ContinuousClock.now < deadline {
+                    Thread.sleep(forTimeInterval: 0.020)
+                    actual = try current()
+                }
+                guard actual == previous else { throw ProtocolFailure(503, "请重新连接原麦克风，或手动选择输入后重试") }
             }
         }
         try FileManager.default.removeItem(at: journal)

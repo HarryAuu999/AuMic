@@ -413,8 +413,9 @@ final class HTTPServer: @unchecked Sendable {
             _ = try InputDevices.virtual(configuredInputUID, scope: kAudioObjectPropertyScopeInput)
         }
     }
-    func exitMode() {
+    func exitMode(completion: (@Sendable () -> Void)? = nil) {
         queue.async { [self] in
+            defer { completion?() }
             guard !busy else { feedback = "请先停止录音并等待尾音"; publish(nil); return }
             manualPrepared = false
             do {
@@ -423,7 +424,7 @@ final class HTTPServer: @unchecked Sendable {
                 if automatic { try link.arm() }
                 startedTarget = nil
                 feedback = ""
-            } catch { feedback = error.localizedDescription }
+            } catch { feedback = "恢复原麦克风失败：\(error.localizedDescription)" }
             publish(nil)
         }
     }

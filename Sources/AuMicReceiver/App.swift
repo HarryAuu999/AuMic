@@ -25,6 +25,7 @@ enum ReceiverData {
 }
 @MainActor final class ReceiverModel: ObservableObject {
     @Published private(set) var snapshot = ReceiverSnapshot()
+    @Published private(set) var restoringInput = false
     private(set) var address = ""
     private let dataDirectory: URL
     private var server: HTTPServer?
@@ -76,7 +77,14 @@ enum ReceiverData {
     func prepareManualInput() { server?.prepareManualInput() }
     func setSaveDiagnostics(_ enabled: Bool) { server?.setSaveDiagnostics(enabled) }
     func exitMode() {
-        if let server { server.exitMode(); return }
+        guard !restoringInput else { return }
+        if let server {
+            restoringInput = true
+            server.exitMode { [weak self] in
+                DispatchQueue.main.async { self?.restoringInput = false }
+            }
+            return
+        }
         // With no server there can be no active capture or playback to drain.
         restoreSavedInput()
     }
@@ -145,6 +153,7 @@ struct AuMicReceiverApp: App {
         model.snapshot.online && !model.snapshot.busy && !model.snapshot.pending
     }
     private var title: String {
+        if model.restoringInput { return "正在恢复原麦克风" }
         if model.snapshot.needsRecovery, !model.snapshot.busy { return "需要恢复原麦克风" }
         guard model.snapshot.online else { return "接收端未就绪" }
         guard model.snapshot.prepared else { return "手表收音模式已关闭" }
@@ -283,21 +292,26 @@ struct AuMicReceiverApp: App {
         }
         MenuBarExtra("AuMic", systemImage: "applewatch") {
             VStack(alignment: .leading, spacing: 12) {
-                Toggle("手表收音模式", isOn: Binding(
-                    get: { model.snapshot.prepared },
-                    set: { enabled in
-                        if enabled { model.prepareManualInput() }
-                        else { restoreOriginalInput() }
-                    }
-                ))
-                .toggleStyle(.switch)
-                .disabled(model.snapshot.prepared
-                          ? model.snapshot.busy || model.snapshot.needsRecovery
-                          : !canEnterMode)
+                if model.restoringInput {
+                    ProgressView("正在恢复原麦克风…")
+                        .controlSize(.small)
+                } else if model.snapshot.needsRecovery {
+                    Label("原麦克风尚未恢复", systemImage: "exclamationmark.triangle")
+                } else {
+                    Toggle("手表收音模式", isOn: Binding(
+                        get: { model.snapshot.prepared },
+                        set: { enabled in
+                            if enabled { model.prepareManualInput() }
+                            else { restoreOriginalInput() }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .disabled(model.snapshot.prepared ? model.snapshot.busy : !canEnterMode)
+                }
 
                 Toggle("手表控制 Codex 听写", isOn: automaticControl)
                     .toggleStyle(.switch)
-                    .disabled(settingsLocked)
+                    .disabled(settingsLocked || model.restoringInput)
 
                 LabeledContent("Mac 当前输入", value: inputName)
                     .font(.callout)
@@ -309,7 +323,7 @@ struct AuMicReceiverApp: App {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if model.snapshot.needsRecovery && !model.snapshot.busy {
+                if model.snapshot.needsRecovery && !model.snapshot.busy && !model.restoringInput {
                     Button("恢复原麦克风…", action: restoreOriginalInput)
                 }
 

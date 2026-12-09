@@ -36,6 +36,7 @@ private final class RecordingFixture {
         var confirmsStart = true
         var confirmsStop = true
         var canRestore = true
+        var restoreDelayMS: Int? = 0
         var canStart = true
         var canOpenOutput = true
     }
@@ -59,10 +60,17 @@ private final class RecordingFixture {
         let playback = playback
         let mode = InputMode(journal: directory.appendingPathComponent("input-recovery.json"), target: target,
                              current: { state.device.withLock { $0.input } }, select: { uid in
-            try state.device.withLock {
+            let delay = try state.device.withLock {
                 if uid == "original", !$0.canRestore { throw ProtocolFailure(503, "fixture offline") }
-                $0.input = uid
+                let delay = uid == "original" ? $0.restoreDelayMS : 0
+                if delay == 0 { $0.input = uid }
                 $0.signals.append(uid)
+                return delay
+            }
+            if let delay, delay > 0 {
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(delay)) {
+                    state.device.withLock { $0.input = uid }
+                }
             }
         })
         let endpoint = DictationEndpoint(trusted: { true }, activate: {}, start: { _ in
@@ -268,6 +276,39 @@ func bluetoothShortBufferDefaultLeavesWiFiUnchanged(bluetooth: Bool, rollback: B
     fixture.queue.sync {}
     #expect(fixture.state.snapshot.withLock { !$0.prepared && !$0.pending })
     #expect(fixture.state.device.withLock { $0.input } == "headset")
+}
+
+@Test func closingWatchModeWaitsForTheSystemToApplyOriginalInput() throws {
+    let fixture = try RecordingFixture(switchInputPerRecording: false)
+    fixture.server.prepareManualInput()
+    fixture.queue.sync {}
+    #expect(fixture.state.snapshot.withLock { $0.prepared && $0.inputUID == InputDevices.inputUID })
+
+    fixture.state.device.withLock { $0.restoreDelayMS = 90 }
+    fixture.server.exitMode()
+    fixture.queue.sync {}
+
+    #expect(fixture.state.snapshot.withLock { !$0.prepared && !$0.pending && !$0.needsRecovery && $0.inputUID == "original" })
+    #expect(fixture.signals == [InputDevices.inputUID, "original"])
+}
+
+@Test func closingWatchModeWhenSystemNeverAppliesTheSwitchKeepsRecoveryAvailable() throws {
+    let fixture = try RecordingFixture(switchInputPerRecording: false)
+    fixture.server.prepareManualInput()
+    fixture.queue.sync {}
+    fixture.state.device.withLock { $0.restoreDelayMS = nil }
+
+    fixture.server.exitMode()
+    fixture.queue.sync {}
+
+    let failed = fixture.state.snapshot.withLock { $0 }
+    #expect(failed.needsRecovery && failed.pending && failed.inputUID == InputDevices.inputUID)
+    #expect(failed.feedback.contains("恢复原麦克风失败"))
+    #expect(fixture.signals == [InputDevices.inputUID, "original"])
+    fixture.state.device.withLock { $0.restoreDelayMS = 0 }
+    fixture.server.exitMode()
+    fixture.queue.sync {}
+    #expect(fixture.state.snapshot.withLock { !$0.prepared && !$0.pending && $0.inputUID == "original" })
 }
 
 @Test func manuallyChoosingAnotherInputWhileIdleReleasesWatchModeWithoutSwitchingItBack() throws {
