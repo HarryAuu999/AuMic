@@ -48,6 +48,28 @@ struct RecordingLifecycleTests {
         #expect(state.move(to: .idle, run: old) == false); #expect(state.move(to: .finishing, run: old) == false)
         #expect(state.phase == .recording); #expect(state.isCurrent(new))
     }
+    @Test(arguments: [RecordingLifecycle.Transport.bluetooth, .wifi])
+    func unfinishedTransportCleanupDoesNotBlockTheOtherTransport(_ failedRoute: RecordingLifecycle.Transport) throws {
+        let otherRoute: RecordingLifecycle.Transport = failedRoute == .bluetooth ? .wifi : .bluetooth
+        var state = RecordingLifecycle()
+        let started = state.begin(transport: failedRoute)
+        let old = try #require(started)
+        let recording = state.move(to: .recording, run: old)
+        let finishing = state.move(to: .finishing, run: old)
+        #expect(recording && finishing)
+        state.fail()
+        state.beginCleanup(failedRoute)
+
+        let attemptedRetry = state.begin(transport: failedRoute)
+        #expect(attemptedRetry == nil)
+        let alternate = state.begin(transport: otherRoute)
+        let next = try #require(alternate)
+        state.endCleanup(failedRoute)
+        #expect(state.isCurrent(next) && state.phase == .connecting)
+        state.cancel()
+        let retry = state.begin(transport: failedRoute)
+        #expect(retry != nil)
+    }
     @Test(arguments: [false, true]) func interruptedActivationKeepsTheNextRunOutUntilCleanup(failed: Bool) throws {
         var state = RecordingLifecycle()
         let first = state.begin()

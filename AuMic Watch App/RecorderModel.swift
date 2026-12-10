@@ -26,7 +26,6 @@ import AuMicCore
     @Published var peakDB: Double = -120
     @Published private(set) var readyToSpeak = false
     @Published var probeBusy = false
-    @Published private(set) var aborting = false
     @Published var localOnly = false
     @Published var batchMS = 500
     private var startRequested = Date()
@@ -52,7 +51,7 @@ import AuMicCore
     private let diagnosticOrigin = ContinuousClock.now
     private let log = Logger(subsystem: "com.harry.watchmic.AuMic", category: "recording")
     var captureInProgress: Bool { [.connecting, .recording, .finishing].contains(state) }
-    var busy: Bool { captureInProgress || lifecycle.isActivatingAudio || probeBusy || aborting }
+    var busy: Bool { captureInProgress || lifecycle.isActivatingAudio || probeBusy }
     init() {
         for name in [AVAudioSession.routeChangeNotification, Notification.Name.AVAudioEngineConfigurationChange] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -120,7 +119,7 @@ import AuMicCore
         }
     }
     private func refreshBluetoothStandby() async {
-        guard bluetoothStandbyCanConnect, !busy else { return }
+        guard bluetoothStandbyCanConnect, !busy, !lifecycle.isCleaning(.bluetooth) else { return }
         if let standby = bluetoothStandby {
             let sender = await standby.task.value
             let connected = await sender?.hasSubscribedLink == true
@@ -134,7 +133,7 @@ import AuMicCore
     }
     private func prepareBluetoothStandbyIfIdle(reusing connectedSender: BLEAudioSender? = nil) {
         guard bluetoothStandbyEnabled, bluetoothStandbyCanConnect || connectedSender != nil,
-              !busy, bluetoothStandby == nil else { return }
+              !busy, bluetoothStandby == nil, !lifecycle.isCleaning(.bluetooth) else { return }
         let task = Task<BLEAudioSender?, Never> {
             if let connectedSender { return connectedSender }
             let sender = await BLEAudioSender()
@@ -249,14 +248,21 @@ import AuMicCore
     }
 
     func start(useBluetooth: Bool = false) {
-        guard !busy, let run = lifecycle.begin() else { return }
+        let onlyLocal = localOnly && !useBluetooth
+        let route: RecordingLifecycle.Transport? = onlyLocal ? nil : (useBluetooth ? .bluetooth : .wifi)
+        guard !busy else { return }
+        guard let run = lifecycle.begin(transport: route) else {
+            if let route, lifecycle.isCleaning(route) {
+                message = useBluetooth ? "蓝牙正在恢复，可切换 Wi-Fi 或稍后再试。" : "Wi-Fi 连接正在恢复，可切换蓝牙或稍后再试。"
+            }
+            return
+        }
         state = lifecycle.phase
         resetCaptureMetrics()
         loggedFirstPCM = false
         bleDiagnostics = [:]
         bleReceivedFrames = useBluetooth ? 0 : nil
         message = "正在连接，请稍候再讲话"
-        let onlyLocal = localOnly && !useBluetooth
         let milliseconds = batchMS
         #if DEBUG
         let earlyCapture = !onlyLocal && CommandLine.arguments.contains("--d-early-capture")
@@ -521,21 +527,34 @@ import AuMicCore
     func cancel() {
         guard state == .connecting || state == .recording || state == .finishing else { return }
         trace("cancel_pressed")
+        let run = lifecycle.run
         lifecycle.cancel(); state = lifecycle.phase; stopCapture()
         worker?.cancel(); worker = nil; finishDeadline?.watchdog.cancel(); finishDeadline = nil
-        let ble = bluetooth; bluetooth = nil
-        let client = transport; transport = nil
-        if ble != nil || client != nil {
-            aborting = true
-            Task {
-                await ble?.abort()
-                await client?.abort()
-                aborting = false
-                prepareBluetoothStandbyIfIdle()
-            }
-        }
+        abortTransports(run: run)
         deactivateAudio()
         level = 0; readyToSpeak = false; message = "已取消采集"
+    }
+    private func abortTransports(run: UUID?) {
+        if let bluetooth {
+            self.bluetooth = nil
+            cleanUp(.bluetooth, run: run) { await bluetooth.abort() }
+        }
+        if let transport {
+            self.transport = nil
+            cleanUp(.wifi, run: run) { await transport.abort() }
+        }
+    }
+    private func cleanUp(_ route: RecordingLifecycle.Transport, run: UUID?,
+                         abort: @escaping @Sendable () async -> Void) {
+        lifecycle.beginCleanup(route)
+        trace("transport_cleanup_started", run: run, details: ["transport": route.rawValue])
+        Task { [weak self] in
+            await abort()
+            guard let self else { return }
+            self.lifecycle.endCleanup(route)
+            self.trace("transport_cleanup_finished", run: run, details: ["transport": route.rawValue])
+            self.prepareBluetoothStandbyIfIdle()
+        }
     }
     private func stopCapture() {
         watchdog?.cancel(); watchdog = nil
@@ -551,19 +570,10 @@ import AuMicCore
     }
     private func fail(_ error: any Error) {
         trace("failed", details: bleDiagnostics.merging(["error": describe(error)]) { _, latest in latest })
+        let run = lifecycle.run
         lifecycle.fail(); state = lifecycle.phase
         stopCapture(); worker?.cancel(); worker = nil; finishDeadline?.watchdog.cancel(); finishDeadline = nil
-        let ble = bluetooth; bluetooth = nil
-        let client = transport; transport = nil
-        if ble != nil || client != nil {
-            aborting = true
-            Task {
-                await ble?.abort()
-                await client?.abort()
-                aborting = false
-                prepareBluetoothStandbyIfIdle()
-            }
-        }
+        abortTransports(run: run)
         deactivateAudio()
         level = 0; readyToSpeak = false; message = describe(error)
         log.error("Capture failed: \(self.message, privacy: .public)")

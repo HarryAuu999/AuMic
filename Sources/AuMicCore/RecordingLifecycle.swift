@@ -7,16 +7,22 @@ public struct RecordingLifecycle: Sendable {
         case idle = "待开始", connecting = "连接中", recording = "采集中"
         case finishing = "正在确认尾音", failed = "失败"
     }
+    public enum Transport: String, Sendable { case bluetooth, wifi }
     public private(set) var phase: Phase = .idle
     public private(set) var run: UUID?
     private var audioActivationRun: UUID?
+    private var cleaningTransports: Set<Transport> = []
     public init() {}
     public var canInterruptInput: Bool { phase == .connecting || phase == .recording }
     public var isActivatingAudio: Bool { audioActivationRun != nil }
-    public mutating func begin() -> UUID? {
+    public mutating func begin(transport: Transport? = nil) -> UUID? {
         guard !isActivatingAudio, phase == .idle || phase == .failed else { return nil }
+        if let transport, isCleaning(transport) { return nil }
         let id = UUID(); run = id; phase = .connecting; return id
     }
+    public func isCleaning(_ transport: Transport) -> Bool { cleaningTransports.contains(transport) }
+    public mutating func beginCleanup(_ transport: Transport) { cleaningTransports.insert(transport) }
+    public mutating func endCleanup(_ transport: Transport) { cleaningTransports.remove(transport) }
     public func isCurrent(_ id: UUID) -> Bool { run == id }
     public mutating func beginAudioActivation(run id: UUID) -> Bool {
         guard isCurrent(id), phase == .connecting, !isActivatingAudio else { return false }
