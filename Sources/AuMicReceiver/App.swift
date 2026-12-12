@@ -28,7 +28,7 @@ enum ReceiverData {
     @Published private(set) var restoringInput = false
     private(set) var address = ""
     private let dataDirectory: URL
-    private var server: HTTPServer?
+    private var server: ReceiverCoordinator?
     private let startupRecovery: InputMode
     private var sleepObservation: AnyCancellable?
     nonisolated static func recoveryJournal(in directory: URL) -> URL {
@@ -50,7 +50,7 @@ enum ReceiverData {
                 throw ProtocolFailure(400, "虚拟音频设备标识不能为空")
             }
             address = "http://\(settings.host):\(settings.port)"
-            server = try HTTPServer(host: settings.host, port: settings.port, token: settings.token,
+            server = try ReceiverCoordinator(host: settings.host, port: settings.port, token: settings.token,
                                     directory: dataDirectory.appendingPathComponent("recordings"),
                                     outputUID: settings.outputDeviceUID ?? InputDevices.sendUID, managed: true,
                                     saveDiagnostics: UserDefaults.standard.bool(forKey: ReceiverData.saveDiagnosticsKey),
@@ -154,7 +154,7 @@ struct AuMicReceiverApp: App {
     }
     private var title: String {
         if model.restoringInput { return "正在恢复原麦克风" }
-        if model.snapshot.needsRecovery, !model.snapshot.busy { return "需要恢复原麦克风" }
+        if model.snapshot.needsRecovery, !model.snapshot.busy { return model.snapshot.recoveryTitle }
         guard model.snapshot.online else { return "接收端未就绪" }
         guard model.snapshot.prepared else { return "手表收音模式已关闭" }
         if receivingAudio { return "正在接收手表声音" }
@@ -165,7 +165,9 @@ struct AuMicReceiverApp: App {
     private var hint: String {
         if !model.snapshot.feedback.isEmpty { return model.snapshot.feedback }
         if model.snapshot.needsRecovery, !model.snapshot.busy {
-            return "请确认 Codex 听写已停止，再恢复原麦克风。"
+            return model.snapshot.linkState == .uncertain
+                ? "请确认 Codex 听写已停止，再恢复原麦克风。"
+                : "请重试恢复原麦克风。"
         }
         if !model.snapshot.online { return model.snapshot.message }
         if !model.snapshot.prepared { return "进入后，可用手表麦克风录音。" }
@@ -194,6 +196,7 @@ struct AuMicReceiverApp: App {
                             }
                             if model.snapshot.pending && !model.snapshot.busy {
                                 Button("恢复原麦克风", action: restoreOriginalInput)
+                                    .disabled(model.restoringInput)
                             }
                         }
                     }
@@ -296,7 +299,7 @@ struct AuMicReceiverApp: App {
                     ProgressView("正在恢复原麦克风…")
                         .controlSize(.small)
                 } else if model.snapshot.needsRecovery {
-                    Label("原麦克风尚未恢复", systemImage: "exclamationmark.triangle")
+                    Label(model.snapshot.recoveryTitle, systemImage: "exclamationmark.triangle")
                 } else {
                     Toggle("手表收音模式", isOn: Binding(
                         get: { model.snapshot.prepared },
@@ -347,7 +350,7 @@ struct AuMicReceiverApp: App {
     }
 
     private func restoreOriginalInput() {
-        if model.snapshot.needsRecovery || !automatic {
+        if model.snapshot.linkState == .uncertain || !automatic {
             showReceiverWindow()
             confirmExit = true
         } else {
@@ -377,7 +380,7 @@ struct AuMicReceiverApp: App {
             let directory = ReceiverData.directory
             let settings = try JSONDecoder().decode(LocalSettings.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
             let outputUID = try? String(contentsOf: directory.appendingPathComponent("output-device.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            let server = try HTTPServer(host: settings.host, port: settings.port, token: settings.token,
+            let server = try ReceiverCoordinator(host: settings.host, port: settings.port, token: settings.token,
                                         directory: directory.appendingPathComponent("recordings"), outputUID: outputUID,
                                         saveDiagnostics: CommandLine.arguments.contains("--save-diagnostics")) { snapshot in
                 if !snapshot.message.isEmpty { print(snapshot.message) }

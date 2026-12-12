@@ -34,6 +34,7 @@ private final class RecordingFixture {
         var signals: [String] = []
         var isReading = false
         var confirmsStart = true
+        var observationAvailable = true
         var confirmsStop = true
         var canRestore = true
         var restoreDelayMS: Int? = 0
@@ -50,7 +51,7 @@ private final class RecordingFixture {
     let queue = DispatchQueue(label: "AuMic.test.requests")
     let state = State()
     let playback = ControlledPlayback()
-    let server: HTTPServer
+    let server: ReceiverCoordinator
 
     init(requireInputBeforeOutput: Bool = false, switchInputPerRecording: Bool = true, saveDiagnostics: Bool = false,
          automatic: Bool = true, playbackBufferArguments: [String] = []) throws {
@@ -86,7 +87,10 @@ private final class RecordingFixture {
                 if $0.confirmsStop { $0.isReading = false }
             }
         }, observe: {
-            state.device.withLock {
+            try state.device.withLock {
+                if !$0.observationAvailable, $0.signals.contains("start") {
+                    throw ProtocolFailure(503, "fixture observation unavailable")
+                }
                 let readers: Set<DictationAudioClient> = $0.isReading ? [client] : []
                 return DictationAudioSnapshot(readers: readers, watchReaders: readers)
             }
@@ -100,7 +104,7 @@ private final class RecordingFixture {
             }
             return playback
         }
-        server = try HTTPServer(host: "127.0.0.1", port: 18766, token: "fixture",
+        server = try ReceiverCoordinator(host: "127.0.0.1", port: 18766, token: "fixture",
                                 directory: directory.appendingPathComponent("recordings"), managed: true,
                                 saveDiagnostics: saveDiagnostics, switchInputPerRecording: switchInputPerRecording,
                                 settings: ReceiverDictationSettings(automatic: automatic), endpoint: endpoint,
@@ -311,6 +315,25 @@ func bluetoothShortBufferDefaultLeavesWiFiUnchanged(bluetooth: Bool, rollback: B
     #expect(fixture.state.snapshot.withLock { !$0.prepared && !$0.pending && $0.inputUID == "original" })
 }
 
+@Test(arguments: ["original", "headset"])
+func aLateMacInputChangeClearsTheRecoveryState(input: String) throws {
+    let fixture = try RecordingFixture(switchInputPerRecording: false)
+    fixture.server.prepareManualInput()
+    fixture.queue.sync {}
+    fixture.state.device.withLock { $0.restoreDelayMS = nil }
+    fixture.server.exitMode()
+    fixture.queue.sync {}
+    #expect(fixture.state.snapshot.withLock { $0.needsRecovery && $0.pending })
+
+    fixture.state.device.withLock { $0.input = input }
+    _ = try fixture.request("/health", method: "GET", body: Data())
+
+    #expect(fixture.state.snapshot.withLock {
+        !$0.prepared && !$0.needsRecovery && !$0.pending && $0.inputUID == input && $0.feedback.isEmpty
+    })
+    #expect(fixture.signals == [InputDevices.inputUID, "original"])
+}
+
 @Test func manuallyChoosingAnotherInputWhileIdleReleasesWatchModeWithoutSwitchingItBack() throws {
     let fixture = try RecordingFixture(switchInputPerRecording: false)
     fixture.server.prepareManualInput()
@@ -409,22 +432,19 @@ func bluetoothShortBufferDefaultLeavesWiFiUnchanged(bluetooth: Bool, rollback: B
     #expect(fixture.signals == [target, "start", "stop", "original", target, "start", "stop"])
 }
 
-@Test func missingReadConfirmationHoldsAudioAndPreventsUnconfirmedRestore() async throws {
-    let fixture = try RecordingFixture()
+@Test func confirmedIdleRetriesOnceAndAllowsNextRecording() async throws {
+    let fixture = try RecordingFixture(switchInputPerRecording: false)
+    fixture.server.prepareManualInput()
+    try await fixture.waitFor { fixture.pending }
     fixture.state.device.withLock { $0.confirmsStart = false }
     let id = try fixture.create()
     try fixture.sendAudio(id: id)
-    #expect(try !fixture.stop(id: id))
+    try await fixture.waitFor { fixture.signals.filter { $0 == "start" }.count == 2 && fixture.link == .armed }
+    #expect(fixture.state.snapshot.withLock { !$0.needsRecovery && $0.prepared })
     #expect(fixture.playback.scheduled == 0)
-    try await fixture.waitFor { fixture.link == .uncertain }
-    #expect(fixture.pending)
-    #expect(fixture.signals == [InputDevices.inputUID, "start"])
-    #expect(throws: ProtocolFailure.self) { try fixture.stop(id: id) }
-    #expect(throws: ProtocolFailure.self) { try fixture.create() }
-    fixture.server.exitMode()
-    try await fixture.waitFor { fixture.link == .armed && !fixture.pending }
-    #expect(fixture.signals == [InputDevices.inputUID, "start", "original"])
-    #expect(throws: ProtocolFailure.self) { try fixture.stop(id: id) }
+    fixture.state.device.withLock { $0.confirmsStart = true }
+    _ = try fixture.create()
+    try await fixture.waitFor { fixture.link == .requested }
 }
 
 @Test func preflightFailureRestoresInputAndLeavesNextRecordingAvailable() async throws {
@@ -510,6 +530,36 @@ func bluetoothShortBufferDefaultLeavesWiFiUnchanged(bluetooth: Bool, rollback: B
         #expect(!fixture.pending)
         #expect(fixture.signals.last == "original")
     }
+}
+
+@Test func bluetoothReconnectCompletesDespiteLateFailureFromPreviousRecording() async throws {
+    let fixture = try RecordingFixture()
+    let (previousID, next) = try fixture.queue.sync {
+        let previous = try fixture.server.beginBLE(lowLatencyRequested: false)
+        previous.recording.fail("fixture disconnect", audio: .drain)
+        fixture.server.failedBLE(id: previous.id)
+        let next = try fixture.server.beginBLE(lowLatencyRequested: false)
+        try next.recording.append(offset: 0, payload: Data([1, 0, 2, 0]))
+        return (previous.id, next)
+    }
+    try await fixture.waitFor { fixture.link == .requested }
+    try fixture.queue.sync {
+        fixture.server.failedBLE(id: previousID)
+        try next.recording.markStopped(offset: 2)
+        try next.recording.finish(expectedFrames: 2, peakQueueFrames: 0, watchElapsedMS: 10)
+        fixture.server.uploadedBLE(id: next.id)
+    }
+    // The fixture does not run the receiver's periodic publication timer.
+    _ = try fixture.request("/health", method: "GET", body: Data())
+    try await fixture.waitFor { fixture.link == .draining }
+    #expect(fixture.signals == [InputDevices.inputUID, "original", InputDevices.inputUID, "start"])
+    fixture.playback.playTail()
+    _ = try fixture.request("/health", method: "GET", body: Data())
+    try await fixture.waitFor { fixture.link == .ended }
+    #expect(fixture.signals == [InputDevices.inputUID, "original", InputDevices.inputUID, "start", "stop", "original"])
+    #expect(fixture.state.snapshot.withLock { snapshot in
+        snapshot.recordings.first { $0.id == next.id }?.playback?.playedFrames
+    } == 2)
 }
 
 @Test func bluetoothStopsOnlyAfterTailAndRestoresTheInput() async throws {
@@ -620,4 +670,43 @@ func deviceRemovalDuringDictationFailsRecordingAndStopsOnlyOnce(bluetooth: Bool)
     #expect(fixture.state.snapshot.withLock { $0.recordings.first { $0.id == id }?.session.state } == "failed")
     fixture.queue.sync { fixture.server.audioDevicesChanged(outputOnline: true) }
     #expect(try fixture.create() != id)
+}
+
+@Test(arguments: [false, true])
+func watchRetryRechecksUnknownStateWithoutLeavingMicrophoneMode(bluetooth: Bool) async throws {
+    let fixture = try RecordingFixture(switchInputPerRecording: false)
+    func start() throws {
+        if bluetooth {
+            try fixture.queue.sync {
+                let session = try fixture.server.beginBLE(lowLatencyRequested: false)
+                try session.recording.append(offset: 0, payload: Data([1, 0, 2, 0]))
+            }
+        } else {
+            _ = try fixture.create()
+        }
+    }
+    fixture.server.prepareManualInput()
+    try await fixture.waitFor { fixture.pending }
+    fixture.state.device.withLock {
+        $0.confirmsStart = false
+        $0.observationAvailable = false
+    }
+    try start()
+    try await fixture.waitFor { fixture.link == .uncertain }
+    #expect(fixture.signals == [InputDevices.inputUID, "start"])
+    #expect(throws: ProtocolFailure.self) { try start() }
+    fixture.state.device.withLock {
+        $0.observationAvailable = true
+        $0.isReading = true
+    }
+    #expect(throws: ProtocolFailure.self) { try start() }
+    #expect(fixture.signals == [InputDevices.inputUID, "start"])
+    fixture.state.device.withLock {
+        $0.isReading = false
+        $0.confirmsStart = true
+    }
+    try start()
+    try await fixture.waitFor { fixture.link == .requested }
+    #expect(fixture.signals == [InputDevices.inputUID, "start", "start"])
+    #expect(fixture.state.snapshot.withLock { $0.prepared && !$0.needsRecovery })
 }

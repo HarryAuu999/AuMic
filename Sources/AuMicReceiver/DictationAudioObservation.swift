@@ -92,6 +92,20 @@ struct DictationAudioSnapshot: Sendable {
     }
 }
 
+enum DictationStartObservationError: LocalizedError, Equatable {
+    case idle
+    case unavailable(String)
+    case ambiguous
+
+    var errorDescription: String? {
+        switch self {
+        case .idle: "Codex 未开始收音，请在手表重试"
+        case .unavailable(let reason): "无法查询 Codex 听写状态：\(reason)"
+        case .ambiguous: "无法确认 Codex 听写状态，请检查 Codex 是否正在听写"
+        }
+    }
+}
+
 struct DictationEndpoint: Sendable {
     let trusted: @Sendable () -> Bool
     let activate: @MainActor @Sendable () async throws -> Void
@@ -106,14 +120,47 @@ struct DictationEndpoint: Sendable {
              observe: { try DictationAudioSnapshot.observeCodex(inputUID: inputUID) })
     }
 
+    // Manual dictation can be active even when AuMic has no recording.
+    func canSendDraft(until deadline: Date) -> Bool {
+        guard !Task.isCancelled, Date.now < deadline,
+              let snapshot = try? observe(), snapshot.readers.isEmpty else { return false }
+        return !Task.isCancelled && Date.now < deadline
+    }
+
     func waitForReader(since baseline: DictationAudioSnapshot) async throws -> DictationAudioClient {
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
+        var queryFailure: String?
+        var sawOtherReader = false
         repeat {
             try Task.checkCancellation()
-            if let reader = (try? observe())?.startedReader(since: baseline) { return reader }
+            do {
+                let snapshot = try observe()
+                if let reader = snapshot.startedReader(since: baseline) { return reader }
+                if !snapshot.readers.isEmpty { sawOtherReader = true }
+            } catch { queryFailure = error.localizedDescription }
             try await Task.sleep(for: .milliseconds(50))
         } while ContinuousClock.now < deadline
-        throw ProtocolFailure(504, "未确认 Codex 开始读取手表声音")
+        if let queryFailure { throw DictationStartObservationError.unavailable(queryFailure) }
+        if sawOtherReader { throw DictationStartObservationError.ambiguous }
+        throw DictationStartObservationError.idle
+    }
+
+    /// Only a fully observed idle interval permits one retry. Query errors never do.
+    @MainActor
+    func startConfirmed(since baseline: DictationAudioSnapshot,
+                        post: () throws -> pid_t) async throws -> (pid_t, DictationAudioClient) {
+        let pid = try post()
+        do { return (pid, try await waitForReader(since: baseline)) }
+        catch DictationStartObservationError.idle {
+            try Task.checkCancellation()
+            let current: DictationAudioSnapshot
+            do { current = try observe() }
+            catch { throw DictationStartObservationError.unavailable(error.localizedDescription) }
+            if let reader = current.startedReader(since: baseline) { return (pid, reader) }
+            guard current.readers.isEmpty else { throw DictationStartObservationError.ambiguous }
+            let retryPID = try post()
+            return (retryPID, try await waitForReader(since: current))
+        }
     }
 
     func waitForStop(_ client: DictationAudioClient) async throws {

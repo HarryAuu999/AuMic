@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreBluetooth
 import Testing
 @testable import AuMicCore
 
@@ -196,6 +197,32 @@ private func request(_ body: Data = Data()) -> Data {
     #expect(deadlines.last == deadline)
 }
 
+@Test func bluetoothPreparationRetriesSystemEncryptionTimeoutBeforeRecording() async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+    var deadlines: [ContinuousClock.Instant] = []
+    try await BLELinkPreparation.prepare(until: deadline) { attemptDeadline in
+        deadlines.append(attemptDeadline)
+        if deadlines.count == 1 {
+            throw NSError(domain: CBErrorDomain, code: CBError.Code.encryptionTimedOut.rawValue)
+        }
+    }
+    #expect(deadlines.count == 2)
+    #expect(deadlines.last == deadline)
+}
+
+@Test(arguments: [CBError.Code.encryptionTimedOut.rawValue, CBError.Code.peerRemovedPairingInformation.rawValue])
+func bluetoothPreparationBoundsSystemConnectionRetries(code: Int) async {
+    var attempts = 0
+    let expected = NSError(domain: CBErrorDomain, code: code)
+    await #expect(throws: expected) {
+        try await BLELinkPreparation.prepare(until: .now.advanced(by: .seconds(12))) { _ in
+            attempts += 1
+            throw expected
+        }
+    }
+    #expect(attempts == (code == CBError.Code.encryptionTimedOut.rawValue ? 2 : 1))
+}
+
 @Test func bluetoothPreparationDoesNotRetryRejectionOrCancellation() async {
     let deadline = ContinuousClock.now.advanced(by: .seconds(12))
     var rejectedAttempts = 0
@@ -227,4 +254,50 @@ private func request(_ body: Data = Data()) -> Data {
         }
     }
     #expect(attempts == 2)
+}
+@Test func bluetoothStartupRequiresFreshSeparatedRoundTrips() {
+    let start = ContinuousClock.now
+    func time(_ ms: Int) -> ContinuousClock.Instant { start.advanced(by: .milliseconds(ms)) }
+    var gate = BLEStartupReadiness()
+    func beginProbe(_ ms: Int) -> Bool { gate.beginProbe(at: time(ms)) }
+
+    #expect(beginProbe(0))
+    #expect(!beginProbe(550))
+    let slowRoundTrip = gate.receive(at: time(600), valid: true)
+    #expect(slowRoundTrip == .milliseconds(600))
+    #expect(!gate.isReady(at: time(600)))
+
+    #expect(beginProbe(760))
+    gate.receive(at: time(790), valid: true)
+    #expect(!beginProbe(930))
+    #expect(beginProbe(950))
+    gate.receive(at: time(980), valid: false)
+    #expect(!gate.isReady(at: time(980)))
+
+    #expect(beginProbe(1140))
+    gate.receive(at: time(1170), valid: true)
+    #expect(!gate.isReady(at: time(1170)))
+    #expect(beginProbe(1330))
+    gate.receive(at: time(1360), valid: true)
+    #expect(gate.isReady(at: time(1360)))
+    #expect(!beginProbe(1590))
+    #expect(beginProbe(1870))
+    gate.receive(at: time(1900), valid: true)
+    #expect(!gate.isReady(at: time(1900)))
+}
+
+@Test func draftSendRejectsExpiredAndAlteredCommands() throws {
+    // The watch connection probe uses this deliberately invalid one-byte write.
+    #expect(DraftSendCommand(Data([0]), token: "test-token") == nil)
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let id = UUID()
+    let packet = DraftSendCommand.make(token: "test-token", now: now, id: id)
+    let accepted = try #require(DraftSendCommand(packet, token: "test-token", now: now))
+    #expect(accepted.id == id)
+    #expect(DraftSendCommand(packet, token: "other-token", now: now) == nil)
+    #expect(DraftSendCommand(packet, token: "test-token", now: now.addingTimeInterval(5)) == nil)
+    #expect(DraftSendCommand(packet, token: "test-token", now: now.addingTimeInterval(-3)) == nil)
+    var tampered = packet
+    tampered[0] ^= 1
+    #expect(DraftSendCommand(tampered, token: "test-token", now: now) == nil)
 }

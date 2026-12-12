@@ -5,7 +5,7 @@ import AuMicCore
 /// Receives Watch audio on the same serial queue as the receiver session store.
 final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     private(set) var message = "蓝牙未开启"
-    private weak var server: HTTPServer?
+    private weak var server: ReceiverCoordinator?
     private var sessionID: String?
     private var waitingForDrain = false
     private var manager: CBPeripheralManager?
@@ -13,6 +13,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     private var serviceID: CBUUID?
     private var token = ""
     private var sender: CBCentral?
+    private var recentDraftSends: [UUID: Date] = [:]
     private var transfer: BLEAudioRecording?
     private var pendingStatus: (CBCentral, Data)?
     private var terminalStatus: [UUID: Data] = [:]
@@ -24,7 +25,7 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         if let sessionID, let transfer { snapshots[sessionID] = transfer.metrics }
         return snapshots
     }
-    func start(server: HTTPServer, queue: DispatchQueue, token: String) {
+    func start(server: ReceiverCoordinator, queue: DispatchQueue, token: String) {
         guard manager == nil else { return }
         self.server = server
         self.token = token
@@ -53,8 +54,10 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
                 properties: [.write, .writeWithoutResponse], value: nil, permissions: .writeable)
             let status = CBMutableCharacteristic(type: CBUUID(string: BLEAudioWire.status),
                 properties: [.notify, .read], value: nil, permissions: .readable)
+            let draftSend = CBMutableCharacteristic(type: CBUUID(string: BLEAudioWire.draftSend),
+                properties: [.write], value: nil, permissions: [.writeable, .writeEncryptionRequired])
             let service = CBMutableService(type: serviceID, primary: true)
-            service.characteristics = [stream, status]
+            service.characteristics = [stream, status, draftSend]
             notify = status
             peripheral.add(service)
         case .poweredOff, .resetting:
@@ -85,17 +88,27 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         guard let first = requests.first else { return }
+        if first.characteristic.uuid == CBUUID(string: BLEAudioWire.draftSend) {
+            guard requests.count == 1 else {
+                peripheral.respond(to: first, withResult: .writeNotPermitted)
+                return
+            }
+            receiveDraftSend(first, on: peripheral)
+            return
+        }
         if requests.count == 1, let data = first.value, data.first == BLEAudioWire.Kind.begin.rawValue {
             let started = ContinuousClock.now
             let accepted = begin(data, from: first.central)
-            if accepted && requestLowLatency { peripheral.setDesiredConnectionLatency(.low, for: first.central) }
             let elapsed = started.duration(to: .now)
             peripheral.respond(to: first, withResult: accepted ? .success : .writeNotPermitted)
             if accepted, let sessionID { server?.traceDictation("ble_begin_response", id: sessionID, elapsed: elapsed) }
             return
         }
 
-        guard let transfer, requests.allSatisfy({ $0.central.identifier == sender?.identifier && $0.value != nil && $0.offset == 0 }) else {
+        guard let transfer, requests.allSatisfy({
+            $0.characteristic.uuid == CBUUID(string: BLEAudioWire.stream) &&
+                $0.central.identifier == sender?.identifier && $0.value != nil && $0.offset == 0
+        }) else {
             peripheral.respond(to: first, withResult: .writeNotPermitted)
             return
         }
@@ -108,6 +121,30 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         } catch {
             if !waitingForDrain { fail(error.localizedDescription) }
             peripheral.respond(to: first, withResult: .unlikelyError)
+        }
+    }
+
+    // The response is returned on the same serial queue as the Core Bluetooth callback.
+    private struct DraftSendWrite: @unchecked Sendable {
+        let peripheral: CBPeripheralManager
+        let request: CBATTRequest
+    }
+
+    private func receiveDraftSend(_ request: CBATTRequest, on peripheral: CBPeripheralManager) {
+        guard request.offset == 0, let data = request.value, let command = DraftSendCommand(data, token: token) else {
+            peripheral.respond(to: request, withResult: .writeNotPermitted)
+            return
+        }
+        let now = Date.now
+        recentDraftSends = recentDraftSends.filter { $0.value > now }
+        guard recentDraftSends[command.id] == nil, recentDraftSends.count < 32, let server else {
+            peripheral.respond(to: request, withResult: .writeNotPermitted)
+            return
+        }
+        recentDraftSends[command.id] = command.expiresAt
+        let write = DraftSendWrite(peripheral: peripheral, request: request)
+        server.pressDraftSend(command) { result in
+            write.peripheral.respond(to: write.request, withResult: result)
         }
     }
 
@@ -128,6 +165,13 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         }
         request.value = packet
         peripheral.respond(to: request, withResult: .success)
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        guard requestLowLatency, characteristic.uuid == notify?.uuid else { return }
+        // Request faster scheduling while Watch is preparing this connection.
+        // The request is asynchronous and the Watch checks readiness independently.
+        peripheral.setDesiredConnectionLatency(.low, for: central)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {

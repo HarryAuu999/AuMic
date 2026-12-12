@@ -270,11 +270,11 @@ struct ReceiverRecoveryTests {
     @Test func retainedReceiverMessageStaysConsistentAfterExit() throws {
         let link = DictationLink(toggle: {})
         try link.arm()
-        let displayed = HTTPServer.receiverEvent("接收端在线", managed: true, link: link)
+        let displayed = ReceiverCoordinator.receiverEvent("接收端在线", managed: true, link: link)
         #expect(displayed == "接收端在线")
-        #expect(HTTPServer.receiverEvent(nil, managed: true, link: link).isEmpty)
+        #expect(ReceiverCoordinator.receiverEvent(nil, managed: true, link: link).isEmpty)
         let exited = DictationLink(toggle: {})
-        #expect(HTTPServer.receiverEvent(nil, managed: true, link: exited).isEmpty)
+        #expect(ReceiverCoordinator.receiverEvent(nil, managed: true, link: exited).isEmpty)
         // The view retains the last non-empty receiver event across both mode changes.
         #expect(!displayed.contains(link.detail))
     }

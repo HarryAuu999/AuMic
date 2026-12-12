@@ -1,7 +1,8 @@
+import CoreBluetooth
 import CryptoKit
 import Foundation
 
-/// Retry service discovery before any recording request has been written.
+/// Retry transient connection failures before any recording or draft command has been written.
 public enum BLELinkPreparation {
     public static func prepare(until deadline: ContinuousClock.Instant,
                                isolation: isolated (any Actor)? = #isolation,
@@ -9,10 +10,56 @@ public enum BLELinkPreparation {
         let firstDeadline = min(deadline, ContinuousClock.now.advanced(by: .seconds(4)))
         do {
             try await attempt(firstDeadline)
-        } catch let error as ProtocolFailure where error.status == 504 && ContinuousClock.now < deadline {
+        } catch {
+            guard (error as? ProtocolFailure)?.status == 504 || isEncryptionTimeout(error),
+                  ContinuousClock.now < deadline else { throw error }
             try Task.checkCancellation()
             try await attempt(deadline)
         }
+    }
+
+    public static func isEncryptionTimeout(_ error: any Error) -> Bool {
+        let failure = error as NSError
+        return failure.domain == CBErrorDomain && failure.code == CBError.Code.encryptionTimedOut.rawValue
+    }
+}
+
+/// A successful begin can arrive while the link still uses its idle connection interval.
+/// Observe two separate round trips before asking the live microphone to fill the queue.
+public struct BLEStartupReadiness: Sendable {
+    public static let timeout: Duration = .seconds(6)
+    private static let maximumRoundTrip: Duration = .milliseconds(200)
+    private static let probeSpacing: Duration = .milliseconds(160)
+    private static let validity: Duration = .milliseconds(500)
+    private var probeSent: ContinuousClock.Instant?
+    private var lastResponse: ContinuousClock.Instant?
+    private var quickResponses = 0
+
+    public init() {}
+
+    public func isReady(at now: ContinuousClock.Instant) -> Bool {
+        guard let lastResponse, lastResponse.duration(to: now) <= Self.validity else { return false }
+        return quickResponses >= 2
+    }
+
+    public mutating func beginProbe(at now: ContinuousClock.Instant) -> Bool {
+        guard probeSent == nil, !isReady(at: now) else { return false }
+        if let lastResponse {
+            let elapsed = lastResponse.duration(to: now)
+            guard elapsed >= Self.probeSpacing else { return false }
+            if elapsed > Self.validity { quickResponses = 0 }
+        }
+        probeSent = now
+        return true
+    }
+
+    @discardableResult public mutating func receive(at now: ContinuousClock.Instant, valid: Bool) -> Duration? {
+        guard let probeSent else { return nil }
+        self.probeSent = nil
+        let roundTrip = probeSent.duration(to: now)
+        quickResponses = valid && roundTrip <= Self.maximumRoundTrip ? quickResponses + 1 : 0
+        lastResponse = now
+        return roundTrip
     }
 }
 
@@ -59,6 +106,7 @@ public enum BLEAudioWire {
 
     public static let stream = "2247B2E6-6BD0-4F3E-AD3B-F5C33BD5CA27"
     public static let status = "FD447846-7BB5-49FD-9128-9406A04E224C"
+    public static let draftSend = "999A3BEA-EAD7-46C0-A79A-53539C6581A3"
     public static let headerSize = 5
     public static let maxFrames = (Int(UInt32.max) - 36) / 2
     public static let ackInterval = 1_600
@@ -110,5 +158,39 @@ public enum BLEAudioWire {
             $0 | (Int($1.element) << ($1.offset * 8))
         }
         return (kind, value, Data(data.dropFirst(headerSize)))
+    }
+}
+
+/// Authenticates an explicit, short-lived Watch press independently of audio packets.
+public struct DraftSendCommand: Sendable {
+    public static let lifetime: TimeInterval = 5
+    public let id: UUID
+    public let expiresAt: Date
+
+    public static func make(token: String, now: Date = .now, id: UUID = UUID()) -> Data {
+        var body = BLEAudioWire.sessionPayload(id.uuidString)
+        var timestamp = UInt64(now.timeIntervalSince1970).littleEndian
+        withUnsafeBytes(of: &timestamp) { body.append(contentsOf: $0) }
+        body.append(contentsOf: HMAC<SHA256>.authenticationCode(for: body, using: key(token)))
+        return body
+    }
+
+    public init?(_ packet: Data, token: String, now: Date = .now) {
+        guard packet.count == 56, !token.isEmpty,
+              let textID = BLEAudioWire.sessionID(from: Data(packet.prefix(16))), let id = UUID(uuidString: textID),
+              HMAC<SHA256>.isValidAuthenticationCode(packet.suffix(32), authenticating: packet.prefix(24),
+                                                     using: Self.key(token)) else { return nil }
+        let elapsed = packet.dropFirst(16).prefix(8).enumerated().reduce(UInt64(0)) {
+            $0 | (UInt64($1.element) << ($1.offset * 8))
+        }
+        let createdAt = Date(timeIntervalSince1970: TimeInterval(elapsed))
+        let age = now.timeIntervalSince(createdAt)
+        guard age >= -2, age < Self.lifetime else { return nil }
+        self.id = id
+        expiresAt = createdAt.addingTimeInterval(Self.lifetime)
+    }
+
+    private static func key(_ token: String) -> SymmetricKey {
+        SymmetricKey(data: SHA256.hash(data: Data(("AuMic Codex draft send v1 " + token).utf8)))
     }
 }

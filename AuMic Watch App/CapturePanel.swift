@@ -14,6 +14,8 @@ struct CapturePanel: View {
     var onStopPressChanged: (Bool) -> Void = { _ in }
     let onStop: () -> Void
     let onCancel: () -> Void
+    var showsDraftSend = false
+    var onSend: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 8) {
@@ -26,8 +28,7 @@ struct CapturePanel: View {
                         .font(.caption).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
                     Text(wakeBeforeStopping && phase == .recording ? "仍在采集 · 抬腕唤醒后点停止" : message)
                         .font(.caption2).fixedSize(horizontal: false, vertical: true)
-                    // During capture there is only one action target. Recovery remains
-                    // available while connecting or awaiting the final acknowledgement.
+                    // Recovery is available while connecting or awaiting acknowledgement.
                     if phase != .recording {
                         Button("取消并恢复", action: onCancel)
                             .accessibilityIdentifier("cancelCapture")
@@ -38,8 +39,28 @@ struct CapturePanel: View {
             StopControl(phase: phase, onStop: onStop, onPressChanged: onStopPressChanged)
                 .equatable()
                 .fixedSize(horizontal: false, vertical: true)
+            if showsDraftSend && (phase == .recording || phase == .finishing) {
+                DraftSendButton(action: onSend)
+            }
         }
         .padding(.horizontal, 8)
+    }
+}
+
+struct DraftSendButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "paperplane")
+                .font(.body.weight(.semibold))
+                .frame(width: 44, height: 44)
+                .background(.quaternary, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("发送")
+        .accessibilityHint("点按 Mac 上 Codex 的发送按钮")
     }
 }
 

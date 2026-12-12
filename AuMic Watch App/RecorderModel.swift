@@ -26,6 +26,9 @@ import AuMicCore
     @Published var peakDB: Double = -120
     @Published private(set) var readyToSpeak = false
     @Published var probeBusy = false
+    @Published private(set) var draftSendStatus: String?
+    @Published private(set) var showsFinishedDraftAction = false
+    @Published private(set) var sendingDraft = false
     @Published var localOnly = false
     @Published var batchMS = 500
     private var startRequested = Date()
@@ -51,7 +54,7 @@ import AuMicCore
     private let diagnosticOrigin = ContinuousClock.now
     private let log = Logger(subsystem: "com.harry.watchmic.AuMic", category: "recording")
     var captureInProgress: Bool { [.connecting, .recording, .finishing].contains(state) }
-    var busy: Bool { captureInProgress || lifecycle.isActivatingAudio || probeBusy }
+    var busy: Bool { captureInProgress || lifecycle.isActivatingAudio || probeBusy || sendingDraft }
     init() {
         for name in [AVAudioSession.routeChangeNotification, Notification.Name.AVAudioEngineConfigurationChange] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -180,6 +183,54 @@ import AuMicCore
             }
         }
     }
+    func sendDraft(useBluetooth: Bool) {
+        guard captureInProgress || showsFinishedDraftAction else { return }
+        guard !sendingDraft else { return }
+        guard !busy else {
+            draftSendStatus = "请等听写结束后再点发送"
+            return
+        }
+        sendingDraft = true
+        draftSendStatus = "正在发送…"
+        let standby = useBluetooth ? bluetoothStandby?.task : nil
+        Task {
+            let prepared = await standby?.value
+            let sender = if let prepared { prepared } else { await BLEAudioSender() }
+            do {
+                try await sender.sendDraft()
+                showsFinishedDraftAction = false
+                draftSendStatus = "已点按 Codex 发送"
+            } catch {
+                draftSendStatus = describe(error)
+            }
+            if prepared == nil { await sender.cancel() }
+            sendingDraft = false
+        }
+    }
+
+    #if DEBUG
+    /// Developer launch probe. Discovers and subscribes without beginning a recording or sending a draft.
+    func probeBluetoothLink() async {
+        guard !busy else { return }
+        probeBusy = true
+        let sender = await BLEAudioSender()
+        trace("ble_probe_started")
+        do {
+            try await sender.prepareStandby()
+            trace("ble_probe_connected", details: await sender.diagnostics)
+            if CommandLine.arguments.contains("--probe-protected-write") {
+                try await sender.probeProtectedWrite()
+                trace("ble_probe_protected_write_rejected_as_expected")
+            }
+        } catch {
+            var diagnostics = await sender.diagnostics
+            diagnostics["error"] = describe(error)
+            trace("ble_probe_failed", details: diagnostics)
+        }
+        await sender.cancel()
+        probeBusy = false
+    }
+    #endif
     func probe() {
         guard !busy else { return }
         bleReceivedFrames = nil
@@ -197,6 +248,8 @@ import AuMicCore
         guard !busy else { return }
         lifecycle.cancel()
         state = lifecycle.phase
+        draftSendStatus = nil
+        showsFinishedDraftAction = false
         resetCaptureMetrics()
         message = "通过 Wi-Fi 连接 Mac"
     }
@@ -251,12 +304,14 @@ import AuMicCore
         let onlyLocal = localOnly && !useBluetooth
         let route: RecordingLifecycle.Transport? = onlyLocal ? nil : (useBluetooth ? .bluetooth : .wifi)
         guard !busy else { return }
+        draftSendStatus = nil
         guard let run = lifecycle.begin(transport: route) else {
             if let route, lifecycle.isCleaning(route) {
                 message = useBluetooth ? "蓝牙正在恢复，可切换 Wi-Fi 或稍后再试。" : "Wi-Fi 连接正在恢复，可切换蓝牙或稍后再试。"
             }
             return
         }
+        showsFinishedDraftAction = false
         state = lifecycle.phase
         resetCaptureMetrics()
         loggedFirstPCM = false
@@ -265,7 +320,7 @@ import AuMicCore
         message = "正在连接，请稍候再讲话"
         let milliseconds = batchMS
         #if DEBUG
-        let earlyCapture = !onlyLocal && CommandLine.arguments.contains("--d-early-capture")
+        let earlyCapture = !onlyLocal && !useBluetooth && CommandLine.arguments.contains("--d-early-capture")
         let serialBluetooth = useBluetooth && !earlyCapture && CommandLine.arguments.contains("--ble-serial-audio-setup")
         #else
         let earlyCapture = false
@@ -415,6 +470,7 @@ import AuMicCore
                 // Deactivate before making the next start available.
                 deactivateAudio()
                 guard move(to: .idle, run: run) else { return }
+                showsFinishedDraftAction = !onlyLocal
                 level = 0
                 if !useBluetooth { message = onlyLocal ? String(format: "本地检查结束 · %.1f秒\n峰值 %.0f dB", seconds, peakDB) : "已完成 · Mac确认全部尾音" }
                 log.info("Completed capture: frames=\(chunker.totalFrames), peakDB=\(self.peakDB)")
@@ -491,6 +547,7 @@ import AuMicCore
         WKInterfaceDevice.current().play(.start)
     }
     private func beginFinishing(run: UUID) {
+        draftSendStatus = nil
         guard lifecycle.isCurrent(run) else { return }
         if state == .recording {
             guard move(to: .finishing, run: run) else { return }
@@ -579,6 +636,7 @@ import AuMicCore
         log.error("Capture failed: \(self.message, privacy: .public)")
     }
     private func describe(_ error: any Error) -> String {
+        if BLELinkPreparation.isEncryptionTimeout(error) { return "蓝牙加密连接超时" }
         if let failure = error as? ProtocolFailure { return failure.message }
         let ns = error as NSError
         log.error("Error domain=\(ns.domain, privacy: .public) code=\(ns.code)")
