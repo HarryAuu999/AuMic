@@ -45,7 +45,7 @@ enum ReceiverData {
         self.dataDirectory = dataDirectory
         startupRecovery = InputMode(journal: Self.recoveryJournal(in: dataDirectory), target: InputDevices.inputUID,
                                     current: current, select: select)
-        if startupRecovery.pending { restoreSavedInput() }
+        restoreSavedInput()
         do {
             let settings = try JSONDecoder().decode(LocalSettings.self, from: Data(contentsOf: dataDirectory.appendingPathComponent("config.json")))
             guard settings.inputDeviceUID?.isEmpty != true, settings.outputDeviceUID?.isEmpty != true else {
@@ -109,12 +109,24 @@ enum ReceiverData {
     func configureDictation(_ settings: ReceiverDictationSettings) { server?.configureDictation(settings) }
     func prepareManualInput() { server?.prepareManualInput() }
     func setSaveDiagnostics(_ enabled: Bool) { server?.setSaveDiagnostics(enabled) }
-    func exitMode() {
+    static func acceptInputRisk() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "听写可能还在收音"
+        alert.informativeText = "切回原麦克风后，听写应用可能录到周围的声音。建议先取消，手动停止听写后再关闭手表收音。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "仍然切换麦克风")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+    func exitMode(consent: String? = nil) {
         guard !restoringInput else { return }
         if let server {
             restoringInput = true
-            server.exitMode { [weak self] in
-                DispatchQueue.main.async { self?.restoringInput = false }
+            server.exitMode(consent: consent) { [weak self] risk in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.restoringInput = false
+                    if let risk, Self.acceptInputRisk() { self.exitMode(consent: risk) }
+                }
             }
             return
         }
@@ -133,13 +145,13 @@ enum ReceiverData {
         next.needsRecovery = next.pending
         snapshot = next
     }
-    func requestQuit(ending id: String?) async -> ReceiverCoordinator.QuitResult {
+    func requestQuit(ending id: String?, consent: String? = nil) async -> ReceiverCoordinator.QuitResult {
         guard let server else {
             if startupRecovery.pending { restoreSavedInput() }
             return startupRecovery.pending ? .failed(snapshot.route) : .ready
         }
         return await withCheckedContinuation { continuation in
-            server.requestQuit(ending: id) { continuation.resume(returning: $0) }
+            server.requestQuit(ending: id, consent: consent) { continuation.resume(returning: $0) }
         }
     }
     func reveal() { NSWorkspace.shared.open(dataDirectory.appendingPathComponent("recordings")) }
@@ -171,8 +183,12 @@ enum ReceiverData {
 
     private func resolveQuit() async -> Bool {
         var confirmedID: String?
+        var consent: String?
         while true {
-            switch await Self.model.requestQuit(ending: confirmedID) {
+            switch await Self.model.requestQuit(ending: confirmedID, consent: consent) {
+            case .risk(let id):
+                guard ReceiverModel.acceptInputRisk() else { return false }
+                consent = id
             case .ready: return true
             case .recording(let id):
                 let alert = NSAlert()
@@ -190,6 +206,7 @@ enum ReceiverData {
                 alert.addButton(withTitle: "取消退出")
                 guard alert.runModal() == .alertFirstButtonReturn else { return false }
                 confirmedID = nil
+                consent = nil
             }
         }
     }
@@ -451,8 +468,8 @@ struct AuMicReceiverApp: App {
                                         let session = recording.session
                                         VStack(alignment: .leading, spacing: 5) {
                                             HStack {
-                                                Text(session.state == "complete" ? "已完成" : session.state == "failed" ? "失败 · 部分音频" : "持续接收中")
-                                                    .foregroundStyle(session.state == "failed" ? .red : .primary)
+                                                Text(recording.statusLabel)
+                                                    .foregroundStyle(recording.failed ? .red : .primary)
                                                 Text(String(format: "%.2f秒 · %d片 · %d帧", Double(session.frames) / 16000, session.chunks, session.frames))
                                                 Spacer()
                                                 if session.state != "receiving", !session.file.isEmpty {

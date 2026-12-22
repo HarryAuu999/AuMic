@@ -173,6 +173,8 @@ final class LivePCMOutput: PCMConsumer {
     private var retired = false
     private var padTail = false
     private var tailScheduled = false
+    // Device validation alone cannot detect a graph that stopped delivering completions.
+    private var drainProgress: (frames: Int, tail: Bool, since: ContinuousClock.Instant)?
 
     init(sessionID: String, deviceUID: String, device: any PlaybackDevice, format: AVAudioFormat,
          onProgress: @escaping @Sendable () -> Void) {
@@ -275,6 +277,7 @@ final class LivePCMOutput: PCMConsumer {
         let drained = state.value.withLock { $0.progress.finishInput(padTail: padTail) }
         try pump()
         if drained { onProgress() }
+        else { checkDrainProgress() }
     }
     func cancel() {
         guard !retired else { return }
@@ -292,10 +295,30 @@ final class LivePCMOutput: PCMConsumer {
         retired = true
         device.stopPlayback()
     }
+    private func checkDrainProgress() {
+        let progress = state.value.withLock { $0.progress }
+        guard progress.snapshot.state == "draining", progress.playbackAllowed else { return }
+        let frames = progress.snapshot.playedFrames
+        let tail = progress.tailPending
+        guard let last = drainProgress, last.frames == frames, last.tail == tail else {
+            drainProgress = (frames, tail, .now)
+            return
+        }
+        // The pump schedules at most a second of audio in 100 ms slices.
+        guard last.since.duration(to: .now) >= .seconds(2) else { return }
+        let stalled = state.value.withLock { item in
+            guard item.progress.snapshot.state == "draining",
+                  item.progress.snapshot.playedFrames == frames, item.progress.tailPending == tail else { return false }
+            item.progress.snapshot.state = "failed"
+            item.progress.snapshot.error = "尾音播放无进展，已停止输出"
+            return true
+        }
+        if stalled { retire() }
+    }
     func snapshot() -> PlaybackSnapshot {
         let phase = state.value.withLock { $0.progress.snapshot.state }
         if phase != "drained", phase != "failed" {
-            do { try device.validate(); try pump() }
+            do { try device.validate(); try pump(); checkDrainProgress() }
             catch { fail(error.localizedDescription) }
         }
         let result = state.value.withLock { $0.progress.snapshot }

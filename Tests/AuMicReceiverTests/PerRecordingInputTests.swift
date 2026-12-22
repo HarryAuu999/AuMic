@@ -17,6 +17,7 @@ private final class ControlledPlayback: PlaybackDevice, Sendable {
     }
     func play() {}
     func stopPlayback() { buffers.withLock { $0.removeAll() } }
+    var callbacks: [@Sendable () -> Void] { buffers.withLock { $0 } }
     var scheduled: Int { buffers.withLock { $0.count } }
     func playTail() {
         let ready = buffers.withLock { queued in
@@ -37,6 +38,7 @@ private final class RecordingFixture {
         var observationAvailable = true
         var confirmsStop = true
         var canRestore = true
+        var selectionDelayMS: Int? = 0
         var restoreDelayMS: Int? = 0
         var canStart = true
         var canOpenOutput = true
@@ -54,7 +56,7 @@ private final class RecordingFixture {
     let server: ReceiverCoordinator
 
     init(requireInputBeforeOutput: Bool = false, switchInputPerRecording: Bool = true, saveDiagnostics: Bool = false,
-         automatic: Bool = true, key: Data? = nil, playbackBufferArguments: [String] = []) throws {
+         automatic: Bool = true, hold: Bool = false, key: Data? = nil, playbackBufferArguments: [String] = []) throws {
         let state = state
         let target = InputDevices.inputUID
         let client = DictationAudioClient(object: 41, pid: 42)
@@ -63,7 +65,7 @@ private final class RecordingFixture {
                              current: { state.device.withLock { $0.input } }, select: { uid in
             let delay = try state.device.withLock {
                 if uid == "original", !$0.canRestore { throw ProtocolFailure(503, "fixture offline") }
-                let delay = uid == "original" ? $0.restoreDelayMS : 0
+                let delay = uid == "original" ? $0.restoreDelayMS : $0.selectionDelayMS
                 if delay == 0 { $0.input = uid }
                 $0.signals.append(uid)
                 return delay
@@ -111,7 +113,7 @@ private final class RecordingFixture {
         server = try ReceiverCoordinator(host: "127.0.0.1", port: 18766, token: "fixture",
                                 directory: directory.appendingPathComponent("recordings"), managed: true,
                                 saveDiagnostics: saveDiagnostics, switchInputPerRecording: switchInputPerRecording,
-                                settings: ReceiverDictationSettings(automatic: automatic), endpoint: endpoint,
+                                settings: ReceiverDictationSettings(automatic: automatic, target: hold ? .custom(DictationProfile.presets()[1]) : .codex), endpoint: endpoint,
                                 inputMode: mode, outputs: outputs, postReturn: {
                                     state.device.withLock { $0.signals.append("return") }
                                     return true
@@ -883,4 +885,166 @@ func quitWaitsForTailThenStopsDictationOnce(alreadyStopped: Bool) async throws {
         next.recording.fail("end", audio: .drain)
         f.server.failedBLE(id: next.id)
     }
+}
+
+@Test(arguments: [false, true]) func r1UncertainExit(force: Bool) async throws {
+    let f = try RecordingFixture(switchInputPerRecording: false)
+    f.server.prepareManualInput()
+    f.queue.sync {}
+    f.state.device.withLock { $0.confirmsStop = false }
+    let id = try f.create()
+    try f.sendAudio(id: id)
+    try await f.waitFor { f.link == .requested }
+    _ = try f.stop(id: id)
+    f.playback.playTail()
+    try await f.waitFor { _ = try? f.stop(id: id); return f.link == .uncertain }
+    f.server.exitMode()
+    f.queue.sync {}
+    #expect(f.pending && f.link == .uncertain)
+    #expect(f.signals == [InputDevices.inputUID, "start", "stop"])
+    f.state.device.withLock { $0.observationAvailable = false }
+    func quit(_ consent: String?) async -> ReceiverCoordinator.QuitResult {
+        await withCheckedContinuation { continuation in
+            f.server.requestQuit(ending: nil, consent: consent) { continuation.resume(returning: $0) }
+        }
+    }
+    #expect(await quit("stale") == .risk(id))
+    #expect(f.pending)
+    if force {
+        f.state.device.withLock { $0.input = "headset" }
+        #expect(await quit(id) == .ready)
+        #expect(f.state.device.withLock { $0.input == "headset" })
+    } else {
+        f.state.device.withLock { $0.isReading = false; $0.observationAvailable = true }
+        f.server.exitMode()
+        f.queue.sync {}
+        #expect(!f.pending && f.signals.last == "original")
+    }
+    #expect(f.signals.filter { $0 == "stop" }.count == 1)
+}
+
+@Test(arguments: [true, false]) func r1SilentPlayback(holding: Bool) async throws {
+    let f = try RecordingFixture(hold: holding)
+    let id = try f.create()
+    try f.sendAudio(id: id)
+    try await f.waitFor { f.link == .requested }
+    _ = try f.stop(id: id)
+    let late = f.playback.callbacks
+    #expect(!late.isEmpty)
+    try await f.waitFor {
+        _ = try? f.stop(id: id)
+        return f.signals.contains("stop") && !f.pending
+    }
+    #expect(throws: ProtocolFailure.self) { try f.stop(id: id) }
+    #expect(f.signals.filter { $0 == "stop" }.count == 1)
+    #expect(f.state.snapshot.withLock { $0.recordings.first { $0.id == id }?.statusLabel == "播放失败" })
+    let next = try f.create()
+    try f.sendAudio(id: next)
+    try await f.waitFor { f.link == .requested }
+    late.forEach { $0() }
+    #expect(try !f.stop(id: next))
+    f.playback.playTail()
+    try await f.waitFor { try f.stop(id: next) }
+    #expect(f.signals.filter { $0 == "stop" }.count == 2)
+}
+
+@Test func r1LateSelection() throws {
+    var input = "mic"
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let mode = InputMode(journal: dir.appendingPathComponent("journal"), target: "virtual",
+                         current: { input }, select: { if $0 != "virtual" { input = $0 } })
+    #expect(throws: ProtocolFailure.self) { try mode.prepare() }
+    #expect(mode.pending)
+    #expect(try !mode.relinquishIfInputChanged())
+    input = "virtual"
+    try mode.restore()
+    #expect(input == "mic" && !mode.pending)
+}
+
+@Test func r1DelayedReadback() throws {
+    var input = "mic"
+    var reads = 0
+    var writes = 0
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let mode = InputMode(journal: dir.appendingPathComponent("journal"), target: "watch", current: {
+        reads += 1
+        if reads == 4 { input = "watch" }
+        return input
+    }, select: { _ in writes += 1 })
+    try mode.prepare()
+    #expect(mode.pending && writes == 1 && input == "watch")
+    input = "headset"
+    try mode.restore()
+    #expect(!mode.pending && input == "headset" && writes == 1)
+}
+
+@Test func r1InterruptedHoldStall() async throws {
+    let f = try RecordingFixture(hold: true)
+    let run = try f.queue.sync {
+        let run = try f.server.beginBLE(lowLatencyRequested: false)
+        try run.recording.append(offset: 0, payload: Data([1, 0, 2, 0]))
+        return run
+    }
+    try await f.waitFor { f.link == .requested }
+    f.queue.sync {
+        run.recording.fail("断连", audio: .drain)
+        f.server.failedBLE(id: run.id)
+    }
+    try await f.waitFor {
+        _ = try f.request("/health", method: "GET", body: Data())
+        return f.link == .ended
+    }
+    #expect(!run.recording.metrics.complete && !f.pending)
+    #expect(f.signals == [InputDevices.inputUID, "start", "stop", "original"])
+}
+
+@Test(arguments: ["watch", "usb", "mic"])
+func r1NeverAppliedDoesNotTrapQuit(later: String) throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var input = "mic"
+    var apply = false
+    func make() -> InputMode {
+        InputMode(journal: dir.appendingPathComponent("journal"), target: "watch",
+                  current: { input }, select: { if apply { input = $0 } })
+    }
+    let original = make()
+    #expect(throws: ProtocolFailure.self) { try original.prepare() }
+    #expect(original.pending)
+    let restarted = make()
+    try restarted.restoreAfterWatchMode()
+    #expect(!restarted.pending && input == "mic")
+    apply = true
+    input = later
+    try make().recoverLateSelection()
+    #expect(input == (later == "usb" ? "usb" : "mic"))
+    try restarted.prepare()
+    #expect(input == "watch")
+    try restarted.restoreAfterWatchMode()
+    #expect(!restarted.pending && input == (later == "usb" ? "usb" : "mic"))
+}
+
+@Test(arguments: [true, false])
+func r1UnappliedRequestCanCloseOrQuit(quit: Bool) async throws {
+    let f = try RecordingFixture(switchInputPerRecording: false)
+    f.state.device.withLock { $0.selectionDelayMS = nil }
+    f.server.prepareManualInput()
+    f.queue.sync {}
+    #expect(f.pending)
+    if quit {
+        #expect(await f.requestExit() == .ready)
+    } else {
+        f.server.exitMode()
+        f.queue.sync {}
+        #expect(!f.pending)
+    }
+    let journal = f.directory.appendingPathComponent("input-recovery.json")
+    #expect(!FileManager.default.fileExists(atPath: journal.path))
+    #expect(FileManager.default.fileExists(atPath: journal.appendingPathExtension("late").path))
+    #expect(f.state.device.withLock { $0.input == "original" })
 }

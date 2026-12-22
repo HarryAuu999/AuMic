@@ -59,6 +59,14 @@ struct ReceiverRecording: Identifiable, Sendable {
     let bluetooth: BLEAudioRecording.Metrics?
 
     var id: String { session.sessionID }
+    var failed: Bool { session.state == "failed" || playback?.state == "failed" }
+    var statusLabel: String {
+        if playback?.state == "failed" { return "播放失败" }
+        if session.state == "failed" { return "失败 · 部分音频" }
+        guard session.state == "complete" else { return "持续接收中" }
+        if let playback, playback.state != "drained" { return "等待播放" }
+        return "已完成"
+    }
 }
 
 struct ReceiverSnapshot: Sendable {
@@ -349,6 +357,9 @@ final class ReceiverCoordinator: @unchecked Sendable {
                     catch { issue = "恢复原麦克风失败：\(error.localizedDescription)" }
                 }
                 if let issue { self.dictationFailures[id] = issue }
+                if playbackFailed && issue == nil {
+                    self.feedback = "声音未完整播放，本段听写已停止"
+                }
                 self.link.didStop(id: id, error: issue, confirmed: issue == nil)
                 self.publish(nil)
             }
@@ -375,19 +386,8 @@ final class ReceiverCoordinator: @unchecked Sendable {
             Self.timingLog.info("Dictation timing phase=\(phase, privacy: .public) sessionID=\(id, privacy: .public) uptimeNs=\(uptime, privacy: .public) operationMs=\(elapsed, privacy: .public)")
         }
     }
-    private var interruptedHold: String?
     private func failDictation(id: String) {
         guard inputSessionID == id else { return }
-        if settings.target.holdsKey, interruptedHold != id, link.sessionID == id {
-            // A disconnected sender cannot end a held key if playback callbacks also stall.
-            interruptedHold = id
-            queue.asyncAfter(deadline: .now() + .seconds(5)) { [weak self] in
-                guard let self, self.inputSessionID == id, self.link.sessionID == id,
-                      self.link.state == .draining else { return }
-                self.live?.cancel(id: id)
-                self.stopDictation(id: id, playbackFailed: true)
-            }
-        }
         switch link.state {
         case .starting where link.sessionID == id:
             if interruptedStart == nil {
@@ -466,7 +466,13 @@ final class ReceiverCoordinator: @unchecked Sendable {
             _ = try InputDevices.virtual(configuredInputUID, scope: kAudioObjectPropertyScopeInput)
         }
     }
-    private func leaveInputMode() throws {
+    // A consent can only cover the session the user was warned about.
+    private func leaveInputMode(consent: String?) throws -> String? {
+        if link.state == .uncertain, let id = link.sessionID, consent != id {
+            guard let observation = try? endpoint.observe(), observation.readers.isEmpty else {
+                return id
+            }
+        }
         manualPrepared = false
         returnChannel = nil
         try mode.restoreAfterWatchMode()
@@ -474,23 +480,30 @@ final class ReceiverCoordinator: @unchecked Sendable {
         if automatic { try link.arm() }
         startedTarget = nil
         feedback = ""
+        return nil
     }
-    func exitMode(completion: (@Sendable () -> Void)? = nil) {
+    func exitMode(consent: String? = nil, completion: (@Sendable (String?) -> Void)? = nil) {
         queue.async { [self] in
-            defer { completion?() }
-            guard !busy else { feedback = "请先停止录音并等待尾音"; publish(nil); return }
-            do { try leaveInputMode() }
+            var warning: String?
+            defer { completion?(warning) }
+            // A snapshot may itself discover a stalled graph. Process its terminal
+            // state before deciding whether it is safe to restore the microphone.
+            publish(nil)
+            guard !busy, link.state != .requested, link.state != .draining else {
+                feedback = "请先停止录音并等待尾音"; publish(nil); return
+            }
+            do { warning = try leaveInputMode(consent: consent) }
             catch { feedback = "无法切换麦克风，请在系统设置中选取可用输入，或再次关闭手表收音。" }
             publish(nil)
         }
     }
 
     enum QuitResult: Sendable, Equatable {
-        case recording(String), ready, failed(String)
+        case recording(String), risk(String), ready, failed(String)
     }
     private var quitting = false
 
-    func requestQuit(ending confirmedID: String?, completion: @escaping @Sendable (QuitResult) -> Void) {
+    func requestQuit(ending confirmedID: String?, consent: String? = nil, completion: @escaping @Sendable (QuitResult) -> Void) {
         queue.async { [self] in
             // Confirmation applies to exactly one recording, even if the Watch restarted.
             if let id = store.capturingID, !bluetooth.hasStopMarker(for: id) {
@@ -498,11 +511,11 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 store.interruptActive(reason: "用户在 Mac 结束收音并退出")
             }
             quitting = true
-            finishQuit(until: .now.advanced(by: .seconds(10)), completion: completion)
+            finishQuit(consent: consent, until: .now.advanced(by: .seconds(10)), completion: completion)
         }
     }
 
-    private func finishQuit(until deadline: ContinuousClock.Instant,
+    private func finishQuit(consent: String?, until deadline: ContinuousClock.Instant,
                             completion: @escaping @Sendable (QuitResult) -> Void) {
         publish(nil)
         if busy || link.state == .requested || link.state == .draining {
@@ -512,12 +525,16 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 return
             }
             queue.asyncAfter(deadline: .now() + .milliseconds(100)) { [self] in
-                finishQuit(until: deadline, completion: completion)
+                finishQuit(consent: consent, until: deadline, completion: completion)
             }
             return
         }
         do {
-            try leaveInputMode()
+            if let id = try leaveInputMode(consent: consent) {
+                quitting = false
+                completion(.risk(id))
+                return
+            }
             completion(.ready)
         } catch {
             quitting = false
@@ -539,6 +556,8 @@ final class ReceiverCoordinator: @unchecked Sendable {
             self.timer = timer; timer.resume()
             if managed {
                 observeInputChanges()
+                do { try mode.recoverLateSelection() }
+                catch { feedback = error.localizedDescription }
                 observeOutput()
                 bluetooth.start(server: self, queue: queue, token: token)
             }
@@ -610,6 +629,8 @@ final class ReceiverCoordinator: @unchecked Sendable {
         var property = InputDevices.address(kAudioHardwarePropertyDefaultInputDevice)
         let callback: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self, self.timer != nil else { return }
+            do { try self.mode.recoverLateSelection() }
+            catch { self.feedback = error.localizedDescription }
             self.publish(nil)
         }
         if AudioObjectAddPropertyListenerBlock(InputDevices.system, &property, queue, callback) == noErr {
