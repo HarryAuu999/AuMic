@@ -60,9 +60,10 @@ public final class InputMode {
     public func requireTargetInput(message: String) throws {
         guard try current() == target else { throw ProtocolFailure(503, message) }
     }
-    public func restore(generation: UUID? = nil) throws {
+    public func restore(generation: UUID? = nil, fallback: (Error) -> String? = { _ in nil },
+                        destination: (String) -> String = { $0 }) throws {
         guard pending else { return }
-        _ = try locked { try restoreLocked(generation: generation) }
+        _ = try locked { try restoreLocked(generation: generation, fallback: fallback, destination: destination) }
     }
 
     public func relinquishIfInputChanged() throws -> Bool {
@@ -70,17 +71,26 @@ public final class InputMode {
         return try locked { try restoreLocked(generation: nil, onlyIfInputChanged: true) }
     }
 
-    @discardableResult private func restoreLocked(generation: UUID?, onlyIfInputChanged: Bool = false) throws -> Bool {
+    @discardableResult private func restoreLocked(generation: UUID?, onlyIfInputChanged: Bool = false,
+                                                       fallback: (Error) -> String? = { _ in nil },
+                                                       destination: (String) -> String = { $0 }) throws -> Bool {
         guard pending else { return false }
         let data = try Data(contentsOf: journal)
         let record = try? JSONDecoder().decode(Record.self, from: data)
         if let generation, record?.generation != generation { return false }
-        let previous = try record?.previous ?? JSONDecoder().decode(String.self, from: data)
+        let saved = try record?.previous ?? JSONDecoder().decode(String.self, from: data)
         let switchedTo = record?.target ?? target // Compatibility with the old string-only record.
         if try current() == switchedTo {
             guard !onlyIfInputChanged else { return false }
+            var previous = destination(saved)
             if previous != switchedTo {
-                try select(previous)
+                do { try select(previous) }
+                catch {
+                    guard let alternative = fallback(error), alternative != previous,
+                          alternative != switchedTo, try current() == switchedTo else { throw error }
+                    previous = alternative
+                    try select(previous)
+                }
                 // Core Audio can apply a selection asynchronously. Wait for readback
                 // without repeating the write or dropping the recovery record early.
                 let deadline = ContinuousClock.now.advanced(by: .milliseconds(500))

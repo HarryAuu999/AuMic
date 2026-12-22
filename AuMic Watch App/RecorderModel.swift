@@ -14,8 +14,160 @@ import AuMicCore
     }
     typealias State = RecordingLifecycle.Phase
     @Published private(set) var state: State = .idle
+    @Published private(set) var returnLabel = "↵ 回车"
+    @Published private(set) var sendingReturn = false
+    @Published private(set) var macMode: UInt8?
+    @Published private(set) var modeFailed = false
+    @Published private(set) var commandNote = ""
+    @Published private(set) var activeChoice: WatchChoice?
+    @Published private(set) var choices: [WatchChoice] = []
+    @Published private(set) var more: String?
+    private var firstPage: WatchPage?
+    private func applyPage(_ page: WatchPage?) {
+        if firstPage != page {
+            choices = page?.items ?? []
+            more = page?.next
+            firstPage = page
+        }
+        activeChoice = page?.active
+    }
+    func choose(_ token: String, bluetooth useBLE: Bool) {
+        guard !busy, !sendingReturn, let mode = macMode, mode != 0,
+              let key = Data(base64Encoded: LocalConfig.returnKey) else { return }
+        let id = UUID()
+        keyID = id
+        sendingReturn = true
+        commandNote = ""
+        keyTask = Task {
+            defer { if keyID == id { sendingReturn = false; keyTask = nil } }
+            let page: WatchPage?
+            if useBLE {
+                let sender = await bluetoothStandby?.task.value
+                guard keyID == id, !Task.isCancelled else { return }
+                page = try? await (bluetooth ?? sender)?.profile(key: key, token: token, until: .now.advanced(by: .seconds(2)))
+            } else {
+                page = try? await makeTransport().profile(key: key, token: token)
+            }
+            guard keyID == id, !Task.isCancelled else { return }
+            guard let page else { commandNote = "未确认，请检查 Mac"; return }
+            if token == more {
+                choices += page.items.filter { !choices.contains($0) }
+                more = page.next
+            } else {
+                applyPage(page)
+                commandNote = page.active?.id == token ? "已切换" : "未确认"
+            }
+        }
+    }
+    var targetName: String {
+        if let activeChoice { return activeChoice.name }
+        return switch macMode.flatMap(ReturnChannel.Action.init(rawValue:)) {
+        case .codex: "Codex"
+        case .chatterfly: "Chatterfly"
+        case .manual: "替代 Mac 麦克风"
+        default: "未连接"
+        }
+    }
+    func updateMacMode(bluetooth useBLE: Bool) async {
+        guard !busy, !sendingReturn else { return }
+        let result: Data?
+        if useBLE {
+            prepareBluetoothStandbyIfIdle()
+            guard case .current(let mode) = await readStandbyMode(allowReplacement: true) else { return }
+            result = mode
+        } else {
+            result = try? await makeTransport().idleMode()
+        }
+        guard !Task.isCancelled, !busy, !sendingReturn else { return }
+        if let result, result.count > 1, let key = Data(base64Encoded: LocalConfig.returnKey),
+           let page = try? ReturnChannel(key)?.openPage(Data(result.dropFirst()), binding: Data(result.prefix(1))) {
+            applyPage(page)
+        } else { applyPage(nil) }
+        macMode = result?.first
+        modeFailed = macMode == nil
+    }
+    private enum StandbyRead {
+        case current(Data?), superseded
+    }
+
+    private func readStandbyMode(allowReplacement: Bool) async -> StandbyRead {
+        guard let standby = bluetoothStandby else { return .current(nil) }
+        func stillIdle() -> Bool {
+            !Task.isCancelled && !busy && !sendingReturn && bluetoothStandbyCanConnect &&
+                standby.id == bluetoothStandby?.id
+        }
+        let sender = await standby.task.value
+        guard stillIdle() else { return .superseded }
+        guard let sender else { return .current(nil) }
+        let mode = try? await sender.idleMode()
+        guard stillIdle() else { return .superseded }
+        let slow = await sender.slowStandby
+        guard stillIdle() else { return .superseded }
+        guard slow && allowReplacement else { return .current(mode) }
+
+        // Publish the replacement task before yielding. A concurrent tap takes
+        // that same task; the abandoned read must never cancel its new owner.
+        trace("ble_slow_standby_replacing")
+        bluetoothStandby = nil
+        prepareBluetoothStandbyIfIdle(replacing: sender)
+        return await readStandbyMode(allowReplacement: false)
+    }
+
+    func retryMode(bluetooth useBLE: Bool) async {
+        guard !busy else { return }
+        resetTransportStatus()
+        if useBLE { await refreshBluetoothStandby() }
+        await updateMacMode(bluetooth: useBLE)
+    }
+    private var keyTask: Task<Void, Never>?
+    private var keyID = UUID()
+
+    func pressReturn(bluetooth useBLE: Bool, action: ReturnChannel.Action = .enter) {
+        guard !busy, !sendingReturn, macMode != nil, macMode != 0, let key = Data(base64Encoded: LocalConfig.returnKey) else { return }
+        let id = UUID()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        keyID = id
+        sendingReturn = true
+        returnLabel = "处理中…"
+        commandNote = ""
+        keyTask = Task {
+            let ok: Bool
+            do {
+                if useBLE {
+                    let sender: BLEAudioSender?
+                    if let bluetooth { sender = bluetooth }
+                    else { sender = await bluetoothStandby?.task.value }
+                    guard keyID == id, !Task.isCancelled else { return }
+                    ok = try await sender?.pressReturn(key: key, action: action, until: deadline) == true
+                } else {
+                    ok = try await makeTransport().pressReturn(key: key, action: action)
+                }
+            } catch { ok = false }
+            guard keyID == id else { return }
+            if action != .enter {
+                if ok { macMode = action.rawValue; activeChoice = nil; firstPage = nil }
+                commandNote = ok ? "已切换" : "切换未确认，请看 Mac"
+            }
+            returnLabel = ok ? "已按回车" : "未确认"
+            WKInterfaceDevice.current().play(ok ? (action == .enter ? .success : .click) : .failure)
+            try? await Task.sleep(for: .milliseconds(950))
+            guard keyID == id else { return }
+            sendingReturn = false
+            returnLabel = "↵ 回车"
+            keyTask = nil
+        }
+    }
+
+    private func resetReturn() {
+        keyID = UUID()
+        keyTask?.cancel()
+        keyTask = nil
+        sendingReturn = false
+        commandNote = ""
+        returnLabel = "↵ 回车"
+    }
     @Published var message = "通过 Wi-Fi 连接 Mac"
-    @Published var level: Float = 0
+    private(set) var waveform = WaveformHistory()
     @Published var seconds: Double = 0
     @Published var received = 0
     @Published private(set) var bleReceivedFrames: Int?
@@ -26,9 +178,6 @@ import AuMicCore
     @Published var peakDB: Double = -120
     @Published private(set) var readyToSpeak = false
     @Published var probeBusy = false
-    @Published private(set) var draftSendStatus: String?
-    @Published private(set) var showsFinishedDraftAction = false
-    @Published private(set) var sendingDraft = false
     @Published var localOnly = false
     @Published var batchMS = 500
     private var startRequested = Date()
@@ -54,7 +203,7 @@ import AuMicCore
     private let diagnosticOrigin = ContinuousClock.now
     private let log = Logger(subsystem: "com.harry.watchmic.AuMic", category: "recording")
     var captureInProgress: Bool { [.connecting, .recording, .finishing].contains(state) }
-    var busy: Bool { captureInProgress || lifecycle.isActivatingAudio || probeBusy || sendingDraft }
+    var busy: Bool { captureInProgress || lifecycle.isActivatingAudio || probeBusy }
     init() {
         for name in [AVAudioSession.routeChangeNotification, Notification.Name.AVAudioEngineConfigurationChange] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -93,6 +242,9 @@ import AuMicCore
         case .background: sceneName = "background"
         @unknown default: sceneName = "unknown"
         }
+        if phase != .active && sendingReturn {
+            resetReturn()
+        }
         trace("scene_changed")
     }
     func setBluetoothStandby(enabled: Bool, phase: ScenePhase) {
@@ -117,6 +269,7 @@ import AuMicCore
         if !bluetoothStandbyEnabled {
             let standby = bluetoothStandby?.task
             bluetoothStandby = nil
+            if enabled && !busy { macMode = nil }
             standby?.cancel()
             if let standby { Task { await standby.value?.cancel() } }
         }
@@ -129,16 +282,20 @@ import AuMicCore
             guard !connected, !Task.isCancelled, bluetoothStandbyCanConnect, !busy,
                   bluetoothStandby?.id == standby.id else { return }
             bluetoothStandby = nil
+            macMode = nil
             await sender?.cancel()
         }
         guard !Task.isCancelled else { return }
         prepareBluetoothStandbyIfIdle()
     }
-    private func prepareBluetoothStandbyIfIdle(reusing connectedSender: BLEAudioSender? = nil) {
+    private func prepareBluetoothStandbyIfIdle(reusing connectedSender: BLEAudioSender? = nil,
+                                               replacing staleSender: BLEAudioSender? = nil) {
         guard bluetoothStandbyEnabled, bluetoothStandbyCanConnect || connectedSender != nil,
               !busy, bluetoothStandby == nil, !lifecycle.isCleaning(.bluetooth) else { return }
         let task = Task<BLEAudioSender?, Never> {
             if let connectedSender { return connectedSender }
+            if let staleSender { await staleSender.cancel() }
+            guard !Task.isCancelled else { return nil }
             let sender = await BLEAudioSender()
             do {
                 try await sender.prepareStandby()
@@ -183,32 +340,21 @@ import AuMicCore
             }
         }
     }
-    func sendDraft(useBluetooth: Bool) {
-        guard captureInProgress || showsFinishedDraftAction else { return }
-        guard !sendingDraft else { return }
-        guard !busy else {
-            draftSendStatus = "请等听写结束后再点发送"
-            return
-        }
-        sendingDraft = true
-        draftSendStatus = "正在发送…"
-        let standby = useBluetooth ? bluetoothStandby?.task : nil
-        Task {
-            let prepared = await standby?.value
-            let sender = if let prepared { prepared } else { await BLEAudioSender() }
-            do {
-                try await sender.sendDraft()
-                showsFinishedDraftAction = false
-                draftSendStatus = "已点按 Codex 发送"
-            } catch {
-                draftSendStatus = describe(error)
-            }
-            if prepared == nil { await sender.cancel() }
-            sendingDraft = false
+    #if DEBUG
+    func observeExistingBluetoothLink() async {
+        guard !busy else { return }
+        probeBusy = true
+        defer { probeBusy = false }
+        trace("ble_observe_started")
+        let sender = await BLEAudioSender()
+        do {
+            let result = try await sender.observeExistingAudioLink()
+            trace("ble_observe_finished", details: ["samples": String(result.samples), "matches": String(result.matches)])
+        } catch {
+            trace("ble_observe_failed", details: ["error": describe(error)])
         }
     }
 
-    #if DEBUG
     /// Developer launch probe. Discovers and subscribes without beginning a recording or sending a draft.
     func probeBluetoothLink() async {
         guard !busy else { return }
@@ -218,10 +364,6 @@ import AuMicCore
         do {
             try await sender.prepareStandby()
             trace("ble_probe_connected", details: await sender.diagnostics)
-            if CommandLine.arguments.contains("--probe-protected-write") {
-                try await sender.probeProtectedWrite()
-                trace("ble_probe_protected_write_rejected_as_expected")
-            }
         } catch {
             var diagnostics = await sender.diagnostics
             diagnostics["error"] = describe(error)
@@ -246,17 +388,17 @@ import AuMicCore
     }
     func resetTransportStatus() {
         guard !busy else { return }
+        macMode = nil; modeFailed = false
         lifecycle.cancel()
         state = lifecycle.phase
-        draftSendStatus = nil
-        showsFinishedDraftAction = false
+        resetReturn()
         resetCaptureMetrics()
         message = "通过 Wi-Fi 连接 Mac"
     }
 
     private func resetCaptureMetrics() {
         bleReceivedFrames = nil
-        seconds = 0; received = 0; level = 0; queuedSeconds = 0; rtt = 0; peakDB = -120
+        seconds = 0; received = 0; waveform = WaveformHistory(); queuedSeconds = 0; rtt = 0; peakDB = -120
         firstAckMS = nil; queueHighWater = 0
         readyToSpeak = false
     }
@@ -292,6 +434,8 @@ import AuMicCore
         }
         let audio = AVAudioSession.sharedInstance()
         try audio.setCategory(.record, mode: .default, options: [])
+        // Haptics are optional. Unsupported settings must not prevent capture.
+        try? audio.setAllowHapticsAndSystemSoundsDuringRecording(true)
         guard try await audio.activate(options: []) else { throw ProtocolFailure(500, "音频会话未激活") }
     }
 
@@ -304,15 +448,14 @@ import AuMicCore
         let onlyLocal = localOnly && !useBluetooth
         let route: RecordingLifecycle.Transport? = onlyLocal ? nil : (useBluetooth ? .bluetooth : .wifi)
         guard !busy else { return }
-        draftSendStatus = nil
         guard let run = lifecycle.begin(transport: route) else {
             if let route, lifecycle.isCleaning(route) {
                 message = useBluetooth ? "蓝牙正在恢复，可切换 Wi-Fi 或稍后再试。" : "Wi-Fi 连接正在恢复，可切换蓝牙或稍后再试。"
             }
             return
         }
-        showsFinishedDraftAction = false
         state = lifecycle.phase
+        resetReturn()
         resetCaptureMetrics()
         loggedFirstPCM = false
         bleDiagnostics = [:]
@@ -378,7 +521,6 @@ import AuMicCore
                     message = useBluetooth ? "正在等待 Mac 确认蓝牙音频…" : "正在启动麦克风，请稍候"
                 }
                 if state == .recording { startWatchdog(run: run) }
-                var nextMeterUpdate = ContinuousClock.now
                 #if DEBUG
                 var nextBLEProgressSample = ContinuousClock.now
                 #endif
@@ -407,10 +549,7 @@ import AuMicCore
                     }
                     if db > peakDB { peakDB = db }
                     let now = ContinuousClock.now
-                    if now >= nextMeterUpdate {
-                        level = Float(max(0, min(1, (db + 65) / 65)))
-                        nextMeterUpdate = now.advanced(by: .milliseconds(100))
-                    }
+                    waveform.add(Float(max(0, min(1, (db + 65) / 65))), at: now)
                     if let ble {
                         let status = try await ble.enqueue(data, stoppedAt: finishDeadline?.stoppedAt)
                         guard lifecycle.isCurrent(run) else { return }
@@ -470,8 +609,7 @@ import AuMicCore
                 // Deactivate before making the next start available.
                 deactivateAudio()
                 guard move(to: .idle, run: run) else { return }
-                showsFinishedDraftAction = !onlyLocal
-                level = 0
+                waveform = WaveformHistory()
                 if !useBluetooth { message = onlyLocal ? String(format: "本地检查结束 · %.1f秒\n峰值 %.0f dB", seconds, peakDB) : "已完成 · Mac确认全部尾音" }
                 log.info("Completed capture: frames=\(chunker.totalFrames), peakDB=\(self.peakDB)")
                 var diagnostics = ["peakQueueSeconds": String(queueHighWater)]
@@ -547,7 +685,6 @@ import AuMicCore
         WKInterfaceDevice.current().play(.start)
     }
     private func beginFinishing(run: UUID) {
-        draftSendStatus = nil
         guard lifecycle.isCurrent(run) else { return }
         if state == .recording {
             guard move(to: .finishing, run: run) else { return }
@@ -561,6 +698,7 @@ import AuMicCore
                 message = localOnly ? "正在结束本地检查…" : "停止收音，等待尾音确认…"
             }
             stopCapture()
+            WKInterfaceDevice.current().play(.stop)
             finishDeadline = (stoppedAt, deadline, Task { [weak self] in
                 do { try await ContinuousClock().sleep(until: deadline) } catch { return }
                 guard let self, self.lifecycle.isCurrent(run), self.state == .finishing else { return }
@@ -583,13 +721,14 @@ import AuMicCore
     }
     func cancel() {
         guard state == .connecting || state == .recording || state == .finishing else { return }
+        resetReturn()
         trace("cancel_pressed")
         let run = lifecycle.run
         lifecycle.cancel(); state = lifecycle.phase; stopCapture()
         worker?.cancel(); worker = nil; finishDeadline?.watchdog.cancel(); finishDeadline = nil
         abortTransports(run: run)
         deactivateAudio()
-        level = 0; readyToSpeak = false; message = "已取消采集"
+        waveform = WaveformHistory(); readyToSpeak = false; message = "已取消采集"
     }
     private func abortTransports(run: UUID?) {
         if let bluetooth {
@@ -626,13 +765,14 @@ import AuMicCore
         engine = nil; inputFormat = nil
     }
     private func fail(_ error: any Error) {
+        resetReturn()
         trace("failed", details: bleDiagnostics.merging(["error": describe(error)]) { _, latest in latest })
         let run = lifecycle.run
         lifecycle.fail(); state = lifecycle.phase
         stopCapture(); worker?.cancel(); worker = nil; finishDeadline?.watchdog.cancel(); finishDeadline = nil
         abortTransports(run: run)
         deactivateAudio()
-        level = 0; readyToSpeak = false; message = describe(error)
+        waveform = WaveformHistory(); readyToSpeak = false; message = describe(error)
         log.error("Capture failed: \(self.message, privacy: .public)")
     }
     private func describe(_ error: any Error) -> String {

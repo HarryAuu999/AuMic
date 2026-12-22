@@ -22,8 +22,7 @@ struct DictationAudioSnapshot: Sendable {
         watchReaders.isEmpty && !readers.contains(where: { $0.pid == client.pid })
     }
 
-    static func observeCodex(inputUID: String) throws -> Self {
-        let target = "com.openai.codex"
+    static func observeApp(inputUID: String, target: String = "com.openai.codex") throws -> Self {
         let watchInput = try InputDevices.virtual(inputUID, scope: kAudioObjectPropertyScopeInput)
         let objects = try audioObjects(InputDevices.system, kAudioHardwarePropertyProcessObjectList)
         // An unavailable process list must never be interpreted as "no readers."
@@ -33,12 +32,12 @@ struct DictationAudioSnapshot: Sendable {
         for object in objects {
             var pid = pid_t(0)
             guard read(object, kAudioProcessPropertyPID, into: &pid) else { throw unavailable }
-            guard pid > 0, belongsToCodex(object, pid: pid, target: target) else { continue }
+            guard pid > 0, belongsToApp(object, pid: pid, target: target) else { continue }
             var running = UInt32(0)
             guard read(object, kAudioProcessPropertyIsRunningInput, into: &running) else { throw unavailable }
             if running == 0 { continue }
             let inputs = try audioObjects(object, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput)
-            guard !inputs.isEmpty else { throw unavailable }
+            guard try countAsReader(inputs: inputs, target: target, executable: executablePath(pid)) else { continue }
             let client = DictationAudioClient(object: object, pid: pid)
             readers.insert(client)
             if inputs.contains(watchInput) { watchReaders.insert(client) }
@@ -46,7 +45,7 @@ struct DictationAudioSnapshot: Sendable {
         return Self(readers: readers, watchReaders: watchReaders)
     }
 
-    private static var unavailable: ProtocolFailure { ProtocolFailure(503, "无法确认 Codex 正在使用的麦克风") }
+    private static var unavailable: ProtocolFailure { ProtocolFailure(503, "无法确认听写应用正在使用的麦克风") }
 
     private static func read<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, into value: inout T) -> Bool {
         var property = InputDevices.address(selector)
@@ -75,17 +74,38 @@ struct DictationAudioSnapshot: Sendable {
         return Array(result.prefix(Int(bytes / objectSize)))
     }
 
-    private static func belongsToCodex(_ object: AudioObjectID, pid: pid_t, target: String) -> Bool {
+    // HAL can report active IO for this spectrum helper with zero input devices.
+    // Never discard a listed input, or treat an unknown reader as idle.
+    static func countAsReader(inputs: [AudioObjectID], target: String,
+                              executable: @autoclosure () -> String?,
+                              bundleID: (URL) -> String? = { Bundle(url: $0)?.bundleIdentifier }) throws -> Bool {
+        if !inputs.isEmpty { return true }
+        guard target == "com.openai.codex", let path = executable(),
+              path.hasSuffix(".app/Contents/Resources/native/system-audio-spectrum"),
+              let end = path.range(of: ".app/Contents/", options: .backwards),
+              bundleID(URL(fileURLWithPath: String(path[..<end.lowerBound]) + ".app")) == target
+        else { throw unavailable }
+        return false
+    }
+
+    private static func executablePath(_ pid: pid_t) -> String? {
+        var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = path.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+        guard length > 0 else { return nil }
+        return String(decoding: path.prefix(while: { $0 != 0 }), as: UTF8.self)
+    }
+
+    private static func belongsToApp(_ object: AudioObjectID, pid: pid_t, target: String) -> Bool {
         // Helpers can report a generic bundle identifier. Match their enclosing application as well.
         var bundle: Unmanaged<CFString>?
         if read(object, kAudioProcessPropertyBundleID, into: &bundle), let bundle {
             let id = bundle.takeRetainedValue() as String
-            if id == target || id.hasPrefix(target + ".") { return true }
+            if id == target { return true }
+            // Only the two known apps have a verified helper naming convention.
+            if [DictationTarget.codex.bundle, DictationTarget.chatterfly.bundle].contains(target),
+               id.hasPrefix(target + ".") { return true }
         }
-        var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let length = path.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
-        guard length > 0 else { return false }
-        let executable = String(decoding: path.prefix(while: { $0 != 0 }), as: UTF8.self)
+        guard let executable = executablePath(pid) else { return false }
         guard let appEnd = executable.range(of: ".app/Contents/") else { return false }
         let app = String(executable[..<appEnd.lowerBound]) + ".app"
         return Bundle(url: URL(fileURLWithPath: app))?.bundleIdentifier == target
@@ -99,9 +119,9 @@ enum DictationStartObservationError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .idle: "Codex 未开始收音，请在手表重试"
-        case .unavailable(let reason): "无法查询 Codex 听写状态：\(reason)"
-        case .ambiguous: "无法确认 Codex 听写状态，请检查 Codex 是否正在听写"
+        case .idle: "听写应用未开始收音，请在手表重试"
+        case .unavailable(let reason): "无法查询听写状态：\(reason)"
+        case .ambiguous: "无法确认听写状态，请检查听写应用是否正在听写"
         }
     }
 }
@@ -113,11 +133,11 @@ struct DictationEndpoint: Sendable {
     let stop: @MainActor @Sendable (String, pid_t) throws -> Void
     let observe: @Sendable () throws -> DictationAudioSnapshot
 
-    static func codex(inputUID: String) -> Self {
-        Self(trusted: { DictationShortcut.trusted }, activate: DictationShortcut.activateExistingTarget,
-             start: { try DictationShortcut.postToggle(option: $0, phase: .start, inputUID: inputUID) },
-             stop: { _ = try DictationShortcut.postToggle(option: $0, phase: .stop, inputUID: inputUID, startedTarget: $1) },
-             observe: { try DictationAudioSnapshot.observeCodex(inputUID: inputUID) })
+    static func live(inputUID: String, target: DictationTarget) -> Self {
+        Self(trusted: { DictationShortcut.trusted }, activate: { try await DictationShortcut.activateExistingTarget(target) },
+             start: { try DictationShortcut.postToggle(option: $0, phase: .start, inputUID: inputUID, app: target) },
+             stop: { _ = try DictationShortcut.postToggle(option: $0, phase: .stop, inputUID: inputUID, startedTarget: $1, app: target) },
+             observe: { try DictationAudioSnapshot.observeApp(inputUID: inputUID, target: target.bundle) })
     }
 
     // Manual dictation can be active even when AuMic has no recording.
@@ -147,7 +167,7 @@ struct DictationEndpoint: Sendable {
 
     /// Only a fully observed idle interval permits one retry. Query errors never do.
     @MainActor
-    func startConfirmed(since baseline: DictationAudioSnapshot,
+    func startConfirmed(since baseline: DictationAudioSnapshot, target: DictationTarget = .codex,
                         post: () throws -> pid_t) async throws -> (pid_t, DictationAudioClient) {
         let pid = try post()
         do { return (pid, try await waitForReader(since: baseline)) }
@@ -158,6 +178,7 @@ struct DictationEndpoint: Sendable {
             catch { throw DictationStartObservationError.unavailable(error.localizedDescription) }
             if let reader = current.startedReader(since: baseline) { return (pid, reader) }
             guard current.readers.isEmpty else { throw DictationStartObservationError.ambiguous }
+            guard target == .codex else { throw DictationStartObservationError.idle }
             let retryPID = try post()
             return (retryPID, try await waitForReader(since: current))
         }
@@ -174,6 +195,6 @@ struct DictationEndpoint: Sendable {
             } else { idleSamples = 0 }
             try await Task.sleep(for: .milliseconds(50))
         } while ContinuousClock.now < deadline
-        throw ProtocolFailure(504, "未确认 Codex 停止听写")
+        throw ProtocolFailure(504, "未确认停止听写")
     }
 }

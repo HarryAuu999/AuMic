@@ -13,7 +13,8 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     private var serviceID: CBUUID?
     private var token = ""
     private var sender: CBCentral?
-    private var recentDraftSends: [UUID: Date] = [:]
+    private var modeReads: [UUID: Data] = [:]
+    private var receipts: [UUID: Data] = [:]
     private var transfer: BLEAudioRecording?
     private var pendingStatus: (CBCentral, Data)?
     private var terminalStatus: [UUID: Data] = [:]
@@ -42,6 +43,8 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         manager = nil
         notify = nil
         pendingStatus = nil
+        modeReads.removeAll()
+        receipts.removeAll()
         terminalStatus.removeAll()
         message = "已关闭蓝牙接收。"
     }
@@ -54,10 +57,14 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
                 properties: [.write, .writeWithoutResponse], value: nil, permissions: .writeable)
             let status = CBMutableCharacteristic(type: CBUUID(string: BLEAudioWire.status),
                 properties: [.notify, .read], value: nil, permissions: .readable)
-            let draftSend = CBMutableCharacteristic(type: CBUUID(string: BLEAudioWire.draftSend),
-                properties: [.write], value: nil, permissions: [.writeable, .writeEncryptionRequired])
+            let control = CBMutableCharacteristic(type: CBUUID(string: ReturnChannel.control),
+                properties: [.read, .write], value: nil, permissions: [.readable, .writeable])
+            let receipt = CBMutableCharacteristic(type: CBUUID(string: ReturnChannel.receipt),
+                properties: [.read], value: nil, permissions: .readable)
+            let mode = CBMutableCharacteristic(type: CBUUID(string: ReturnChannel.mode),
+                properties: [.read], value: nil, permissions: .readable)
             let service = CBMutableService(type: serviceID, primary: true)
-            service.characteristics = [stream, status, draftSend]
+            service.characteristics = [stream, status, control, receipt, mode]
             notify = status
             peripheral.add(service)
         case .poweredOff, .resetting:
@@ -72,6 +79,8 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
         handleDisconnect(reason)
         notify = nil
         pendingStatus = nil
+        modeReads.removeAll()
+        receipts.removeAll()
         terminalStatus.removeAll()
         message = reason
     }
@@ -88,12 +97,19 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         guard let first = requests.first else { return }
-        if first.characteristic.uuid == CBUUID(string: BLEAudioWire.draftSend) {
-            guard requests.count == 1 else {
+        if first.characteristic.uuid == CBUUID(string: ReturnChannel.control) {
+            let peer = first.central.identifier
+            guard requests.count == 1, first.offset == 0, let packet = first.value,
+                  let reply = server?.receiveReturn(packet, peer: peer) else {
                 peripheral.respond(to: first, withResult: .writeNotPermitted)
                 return
             }
-            receiveDraftSend(first, on: peripheral)
+            receipts[peer] = reply
+            peripheral.respond(to: first, withResult: .success)
+            return
+        }
+        guard requests.allSatisfy({ $0.characteristic.uuid == CBUUID(string: BLEAudioWire.stream) }) else {
+            peripheral.respond(to: first, withResult: .writeNotPermitted)
             return
         }
         if requests.count == 1, let data = first.value, data.first == BLEAudioWire.Kind.begin.rawValue {
@@ -125,30 +141,31 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     }
 
     // The response is returned on the same serial queue as the Core Bluetooth callback.
-    private struct DraftSendWrite: @unchecked Sendable {
-        let peripheral: CBPeripheralManager
-        let request: CBATTRequest
-    }
-
-    private func receiveDraftSend(_ request: CBATTRequest, on peripheral: CBPeripheralManager) {
-        guard request.offset == 0, let data = request.value, let command = DraftSendCommand(data, token: token) else {
-            peripheral.respond(to: request, withResult: .writeNotPermitted)
-            return
-        }
-        let now = Date.now
-        recentDraftSends = recentDraftSends.filter { $0.value > now }
-        guard recentDraftSends[command.id] == nil, recentDraftSends.count < 32, let server else {
-            peripheral.respond(to: request, withResult: .writeNotPermitted)
-            return
-        }
-        recentDraftSends[command.id] = command.expiresAt
-        let write = DraftSendWrite(peripheral: peripheral, request: request)
-        server.pressDraftSend(command) { result in
-            write.peripheral.respond(to: write.request, withResult: result)
-        }
-    }
-
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        let uuid = request.characteristic.uuid
+        if uuid == CBUUID(string: ReturnChannel.mode) {
+            guard let server else { peripheral.respond(to: request, withResult: .readNotPermitted); return }
+            let peer = request.central.identifier
+            if request.offset == 0 { modeReads[peer] = server.watchStatus }
+            guard let data = modeReads[peer], request.offset <= data.count else {
+                peripheral.respond(to: request, withResult: .invalidOffset); return
+            }
+            request.value = Data(data.dropFirst(request.offset))
+            peripheral.respond(to: request, withResult: .success)
+            return
+        }
+        if uuid == CBUUID(string: ReturnChannel.control) || uuid == CBUUID(string: ReturnChannel.receipt) {
+            let peer = request.central.identifier
+            if uuid == CBUUID(string: ReturnChannel.control) {
+                guard request.offset == 0 else { peripheral.respond(to: request, withResult: .invalidOffset); return }
+                receipts[peer] = nil
+                request.value = server?.returnChallenge(peer)
+            } else if let data = receipts[peer], request.offset <= data.count {
+                request.value = Data(data.dropFirst(request.offset))
+            }
+            peripheral.respond(to: request, withResult: request.value == nil ? .readNotPermitted : .success)
+            return
+        }
         guard request.characteristic.uuid == notify?.uuid else {
             peripheral.respond(to: request, withResult: .readNotPermitted)
             return
@@ -175,6 +192,9 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        server?.forgetReturn(central.identifier)
+        modeReads[central.identifier] = nil
+        receipts.removeValue(forKey: central.identifier)
         if sender?.identifier == central.identifier { handleDisconnect("手表蓝牙连接已断开") }
         if pendingStatus?.0.identifier == central.identifier { pendingStatus = nil }
         terminalStatus.removeValue(forKey: central.identifier)
@@ -234,6 +254,10 @@ final class BLEAudioReceiver: NSObject, CBPeripheralManagerDelegate {
             if let sessionID { server?.uploadedBLE(id: sessionID) }
         default: throw ProtocolFailure(400, "蓝牙音频消息顺序无效")
         }
+    }
+
+    func hasStopMarker(for id: String) -> Bool {
+        sessionID == id && transfer?.metrics.framesAtStop != nil
     }
 
     func poll(sessions: [SessionSnapshot], playback: [PlaybackSnapshot], link: DictationLink) {

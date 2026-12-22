@@ -19,7 +19,7 @@ enum InputDevices {
             AudioObjectGetPropertyData(system, &key, UInt32(MemoryLayout.size(ofValue: qualifier)), &qualifier, &size, &id)
         }
         guard status == noErr, id != 0 else {
-            throw ProtocolFailure(503, "设备离线（\(uid)）。请连接设备，或手动选择可用输入，再退出模式。")
+            throw ProtocolFailure(503, "麦克风已离线。请连接设备，或手动选择可用输入，再退出模式。")
         }
         return id
     }
@@ -50,8 +50,34 @@ enum InputDevices {
         guard AudioObjectGetPropertyData(id, &key, 0, nil, &size, &uid) == noErr, let uid else { throw ProtocolFailure(503, "无法读取输入标识") }
         return uid.takeRetainedValue() as String
     }
+    static func displayName(_ uid: String, lookup: (String) -> String? = systemName) -> String {
+        switch uid {
+        case inputUID: return "BlackHole 2ch"
+        case MicrophoneRoute.gold.input: return "GoldMic"
+        case "BuiltInMicrophoneDevice": return "Mac 内置麦克风"
+        case "", "未知": return "暂时无法识别麦克风"
+        default:
+            guard let name = lookup(uid)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty, name != uid,
+                  name.range(of: #"(?i)^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}"#, options: .regularExpression) == nil
+            else { return "外接麦克风" }
+            return name
+        }
+    }
+    private static func systemName(_ uid: String) -> String? {
+        guard let device = try? resolve(uid) else { return nil }
+        var key = address(kAudioObjectPropertyName)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        guard AudioObjectGetPropertyData(device, &key, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
+    }
+    struct Offline: LocalizedError {
+        var errorDescription: String? { "麦克风已离线" }
+    }
     static func select(_ uid: String) throws {
-        var id = try resolve(uid)
+        var id: AudioDeviceID
+        do { id = try resolve(uid) } catch { throw Offline() }
         var key = address(kAudioHardwarePropertyDefaultInputDevice)
         guard AudioObjectSetPropertyData(system, &key, 0, nil, UInt32(MemoryLayout.size(ofValue: id)), &id) == noErr else { throw ProtocolFailure(503, "系统未接受输入切换") }
     }

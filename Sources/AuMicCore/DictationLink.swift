@@ -33,10 +33,10 @@ public final class DictationLink {
             guard state != .uncertain else { throw ProtocolFailure(409, detail) }
             return false
         }
-        guard state == .armed || state == .ended else { throw ProtocolFailure(409, "联动需人工复位：确认Codex听写关闭后重新启用") }
+        guard state == .armed || state == .ended else { throw ProtocolFailure(409, "联动需人工复位：确认听写关闭后重新启用") }
         sessionID = id
         uploadedBeforeStart = false
-        state = .starting; detail = "正在启动 Codex 听写"
+        state = .starting; detail = "正在启动听写"
         return true
     }
     public func didStart(id: String, error: String? = nil, confirmed: Bool = false) {
@@ -47,7 +47,7 @@ public final class DictationLink {
             state = .draining; detail = "正在等待尾音播完，尚未发送结束快捷键"
         } else {
             state = .requested
-            detail = confirmed ? "Codex 正在读取手表声音" : "开始快捷键已发送；Codex是否就绪需看屏幕确认"
+            detail = confirmed ? "听写应用正在读取手表声音" : "开始快捷键已发送；听写是否就绪需看屏幕确认"
         }
     }
     public func uploaded(id: String) {

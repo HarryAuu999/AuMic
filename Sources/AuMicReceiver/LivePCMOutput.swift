@@ -306,7 +306,11 @@ final class LivePCMOutput: PCMConsumer {
 
 /// Active output is the admission gate; the graph stops with that session.
 final class LiveOutputs {
-    let deviceUID: String
+    private(set) var deviceUID: String
+    func switchDevice(to uid: String) {
+        precondition(active == nil)
+        deviceUID = uid
+    }
     private var active: (id: String, output: LivePCMOutput)?
     private var recent: [PlaybackSnapshot] = []
     private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(CaptureLimits.sampleRate),

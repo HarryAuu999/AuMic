@@ -54,6 +54,8 @@ watch.write_text(
     '}\n'
 )
 os.chmod(watch, 0o600)
+import runpy
+runpy.run_path(str(root / 'scripts/prepare-return.py'))
 (local / 'recordings').mkdir(exist_ok=True)
 print(f'配置已准备：http://{host}:18765（凭据仅保存在本机ignored文件）')
 print('Wi-Fi 数字地址备用已准备' if ipv4 else '未读取到可用的 Wi-Fi 私有 IPv4 地址')

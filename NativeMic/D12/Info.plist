@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.aumic.lab.receiver</string>
+<key>CFBundleName</key><string>AuMic D1.2</string>
+<key>CFBundleExecutable</key><string>AuMicD12</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleShortVersionString</key><string>1.2</string>
+<key>LSUIElement</key><true/>
+<key>NSBluetoothAlwaysUsageDescription</key><string>接收 Apple Watch 测试音频，送至 GoldMic。</string>
+<key>NSLocalNetworkUsageDescription</key><string>接收已配对手表通过 Wi-Fi 发送的音频。</string>
+</dict></plist>

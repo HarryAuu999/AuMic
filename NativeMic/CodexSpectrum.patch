@@ -1,0 +1,74 @@
+--- a/Sources/AuMicReceiver/DictationAudioObservation.swift
++++ b/Sources/AuMicReceiver/DictationAudioObservation.swift
+@@ -37,7 +37,7 @@
+             guard read(object, kAudioProcessPropertyIsRunningInput, into: &running) else { throw unavailable }
+             if running == 0 { continue }
+             let inputs = try audioObjects(object, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput)
+-            guard !inputs.isEmpty else { throw unavailable }
++            guard try countAsReader(inputs: inputs, target: target, executable: executablePath(pid)) else { continue }
+             let client = DictationAudioClient(object: object, pid: pid)
+             readers.insert(client)
+             if inputs.contains(watchInput) { watchReaders.insert(client) }
+@@ -74,6 +74,27 @@
+         return Array(result.prefix(Int(bytes / objectSize)))
+     }
+ 
++    // HAL can report active IO for this spectrum helper with zero input devices.
++    // Never discard a listed input, or treat an unknown reader as idle.
++    static func countAsReader(inputs: [AudioObjectID], target: String,
++                              executable: @autoclosure () -> String?,
++                              bundleID: (URL) -> String? = { Bundle(url: $0)?.bundleIdentifier }) throws -> Bool {
++        if !inputs.isEmpty { return true }
++        guard target == "com.openai.codex", let path = executable(),
++              path.hasSuffix(".app/Contents/Resources/native/system-audio-spectrum"),
++              let end = path.range(of: ".app/Contents/", options: .backwards),
++              bundleID(URL(fileURLWithPath: String(path[..<end.lowerBound]) + ".app")) == target
++        else { throw unavailable }
++        return false
++    }
++
++    private static func executablePath(_ pid: pid_t) -> String? {
++        var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
++        let length = path.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
++        guard length > 0 else { return nil }
++        return String(decoding: path.prefix(while: { $0 != 0 }), as: UTF8.self)
++    }
++
+     private static func belongsToApp(_ object: AudioObjectID, pid: pid_t, target: String) -> Bool {
+         // Helpers can report a generic bundle identifier. Match their enclosing application as well.
+         var bundle: Unmanaged<CFString>?
+@@ -81,10 +102,7 @@
+             let id = bundle.takeRetainedValue() as String
+             if id == target || id.hasPrefix(target + ".") { return true }
+         }
+-        var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+-        let length = path.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+-        guard length > 0 else { return false }
+-        let executable = String(decoding: path.prefix(while: { $0 != 0 }), as: UTF8.self)
++        guard let executable = executablePath(pid) else { return false }
+         guard let appEnd = executable.range(of: ".app/Contents/") else { return false }
+         let app = String(executable[..<appEnd.lowerBound]) + ".app"
+         return Bundle(url: URL(fileURLWithPath: app))?.bundleIdentifier == target
+--- a/Tests/AuMicReceiverTests/DictationAudioObservationTests.swift
++++ b/Tests/AuMicReceiverTests/DictationAudioObservationTests.swift
+@@ -123,3 +123,20 @@
+     #expect(!endpoint(nil).canSendDraft(until: deadline))
+     #expect(!endpoint(.init(readers: [client], watchReaders: [])).canSendDraft(until: deadline))
+ }
++
++@Test func onlyDeviceLessCodexSpectrumIsIgnored() throws {
++    let helper = "/Applications/ChatGPT.app/Contents/Resources/native/system-audio-spectrum"
++    func count(_ path: String?, _ devices: [UInt32] = [], _ target: String = "com.openai.codex") throws -> Bool {
++        try DictationAudioSnapshot.countAsReader(inputs: devices, target: target, executable: path,
++                                                  bundleID: { $0.lastPathComponent == "ChatGPT.app" ? "com.openai.codex" : nil })
++    }
++    #expect(throws: (any Error).self) { try count(helper.replacingOccurrences(of: "ChatGPT.app", with: "Other.app")) }
++    #expect(try !count(helper))
++    #expect(try count(helper, [42]))
++    #expect(try count(nil, [42]))
++    #expect(throws: (any Error).self) { try count(nil) }
++    #expect(throws: (any Error).self) { try count(helper + "-other") }
++    #expect(throws: (any Error).self) { try count("/tmp/system-audio-spectrum") }
++    #expect(throws: (any Error).self) { try count(helper, [], "another.target") }
++    #expect(throws: (any Error).self) { try count("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT") }
++}

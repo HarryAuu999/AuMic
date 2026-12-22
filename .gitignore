@@ -4,3 +4,5 @@
 DerivedData/
 AuMic Watch App/LocalConfig.swift
 *.xcuserstate
+
+xcuserdata/

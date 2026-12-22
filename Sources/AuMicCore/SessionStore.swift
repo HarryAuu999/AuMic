@@ -183,6 +183,11 @@ public final class SessionStore {
         }
     }
     public var snapshots: [SessionSnapshot] { sessions.values.map(\.snapshot).sorted { $0.createdAt < $1.createdAt } }
+    // An archive still being committed is busy, but no longer accepts audio.
+    public var capturingID: String? {
+        guard let activeID, sessions[activeID]?.finalizingArchive == false else { return nil }
+        return activeID
+    }
     public var isReceiving: Bool { activeID != nil }
     public func snapshot(createdWith key: String) -> SessionSnapshot? {
         creationKeys[key].flatMap { sessions[$0]?.snapshot }

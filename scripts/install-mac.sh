@@ -23,6 +23,10 @@ trap '/bin/rm -rf -- "$stage"' EXIT
 ditto "$src" "$stage/AuMic.app"
 codesign --verify --strict -R="$requirement" "$stage/AuMic.app"
 python3 scripts/migrate-mac-data.py "$legacy_data" "$HOME/Library/Application Support/AuMic"
+# Only locally provisioned development pairs have remote Return enabled.
+if [[ -f .local/return.key ]]; then
+    install -m 600 .local/return.key "$HOME/Library/Application Support/AuMic/return.key"
+fi
 # Swap an existing bundle atomically on the same filesystem. The previous installed bundle is removed only after a successful exchange.
 python3 - "$stage/AuMic.app" "$dest" <<'PY'
 import ctypes, os, sys, shutil

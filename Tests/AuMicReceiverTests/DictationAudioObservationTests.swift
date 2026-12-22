@@ -73,7 +73,7 @@ private struct ObservationProbeFailure: Error, LocalizedError {
     snapshot.linkState = .uncertain
     #expect(snapshot.recoveryTitle == "无法确认 Codex 听写状态")
     snapshot.linkState = .armed
-    #expect(snapshot.recoveryTitle == "需要恢复原麦克风")
+    #expect(snapshot.recoveryTitle == "麦克风切换未完成")
 }
 
 @Test @MainActor func delayedStartDoesNotReceiveSecondToggle() async throws {
@@ -122,4 +122,21 @@ private struct ObservationProbeFailure: Error, LocalizedError {
     #expect(!idle.canSendDraft(until: .distantPast))
     #expect(!endpoint(nil).canSendDraft(until: deadline))
     #expect(!endpoint(.init(readers: [client], watchReaders: [])).canSendDraft(until: deadline))
+}
+
+@Test func onlyDeviceLessCodexSpectrumIsIgnored() throws {
+    let helper = "/Applications/ChatGPT.app/Contents/Resources/native/system-audio-spectrum"
+    func count(_ path: String?, _ devices: [UInt32] = [], _ target: String = "com.openai.codex") throws -> Bool {
+        try DictationAudioSnapshot.countAsReader(inputs: devices, target: target, executable: path,
+                                                  bundleID: { $0.lastPathComponent == "ChatGPT.app" ? "com.openai.codex" : nil })
+    }
+    #expect(throws: (any Error).self) { try count(helper.replacingOccurrences(of: "ChatGPT.app", with: "Other.app")) }
+    #expect(try !count(helper))
+    #expect(try count(helper, [42]))
+    #expect(try count(nil, [42]))
+    #expect(throws: (any Error).self) { try count(nil) }
+    #expect(throws: (any Error).self) { try count(helper + "-other") }
+    #expect(throws: (any Error).self) { try count("/tmp/system-audio-spectrum") }
+    #expect(throws: (any Error).self) { try count(helper, [], "another.target") }
+    #expect(throws: (any Error).self) { try count("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT") }
 }

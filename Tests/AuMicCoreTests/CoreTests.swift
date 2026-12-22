@@ -301,3 +301,48 @@ func bluetoothPreparationBoundsSystemConnectionRetries(code: Int) async {
     tampered[0] ^= 1
     #expect(DraftSendCommand(tampered, token: "test-token", now: now) == nil)
 }
+
+@Test func standbyDoesNotDelayNormalStartsOrReplaceByAgeAlone() {
+    let t = ContinuousClock.now
+    var link = BLEStandbyHealth()
+    link.didSubscribe(at: t)
+    link.startRead(at: t)
+    link.response(at: t.advanced(by: .milliseconds(100)))
+    for offset in [2463, 3160, 3590, 4278, 6745, 9299, 13178, 17196, 29386, 30538, 125507] {
+        let now = t.advanced(by: .milliseconds(offset))
+        #expect(!link.needsReplacement(at: now))
+        link.startRead(at: now)
+        link.response(at: now.advanced(by: .milliseconds(142)))
+        #expect(!link.needsReplacement(at: now.advanced(by: .seconds(1))))
+    }
+}
+
+@Test func standbyDetectsSlowOutstandingReadBeforeTheRecordedTap() {
+    let t = ContinuousClock.now
+    var link = BLEStandbyHealth()
+    link.didSubscribe(at: t)
+    let wake = t.advanced(by: .seconds(124))
+    link.startRead(at: wake)
+    #expect(!link.needsReplacement(at: wake.advanced(by: .milliseconds(100))))
+    #expect(link.needsReplacement(at: wake.advanced(by: .milliseconds(350))))
+    #expect(link.needsReplacement(at: wake.advanced(by: .milliseconds(761))))
+    link.response(at: wake.advanced(by: .milliseconds(900)))
+    #expect(link.needsReplacement(at: wake.advanced(by: .seconds(1))))
+    link.didSubscribe(at: wake.advanced(by: .seconds(2)))
+    #expect(!link.needsReplacement(at: wake.advanced(by: .seconds(3))))
+}
+
+@Test func unresponsiveReplacementDoesNotCauseAReconnectLoop() {
+    let t = ContinuousClock.now
+    var link = BLEStandbyHealth()
+    link.didSubscribe(at: t)
+    for offset in [0, 4, 8, 12] {
+        let poll = t.advanced(by: .seconds(offset))
+        link.startRead(at: poll)
+        #expect(!link.needsReplacement(at: poll.advanced(by: .seconds(1))))
+    }
+    link.startRead(at: t.advanced(by: .seconds(16)))
+    link.response(at: t.advanced(by: .milliseconds(16055)))
+    link.startRead(at: t.advanced(by: .seconds(19)))
+    #expect(link.needsReplacement(at: t.advanced(by: .milliseconds(19600))))
+}

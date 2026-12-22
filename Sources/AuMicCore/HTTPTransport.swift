@@ -159,6 +159,31 @@ public actor WatchTransport {
         }
         session.finishTasksAndInvalidate()
     }
+    public func idleMode() async throws -> Data? {
+        defer { session.finishTasksAndInvalidate() }
+        let data = try await request(path: "v1/mode", data: Data(), retry: false, timeout: 1.5)
+        return data
+    }
+
+    /// Dedicated, one-shot transport. Never enqueue or retry a key as audio.
+    public func pressReturn(key: Data, action: ReturnChannel.Action = .enter) async throws -> Bool {
+        defer { session.finishTasksAndInvalidate() }
+        guard let channel = ReturnChannel(key) else { return false }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let challenge = try await request(path: "v1/return/challenge", data: Data(), retry: false, deadline: deadline)
+        guard let command = channel.command(for: challenge, action: action) else { return false }
+        let receipt = try await request(path: "v1/return/press", data: command, retry: false, deadline: deadline)
+        return channel.confirm(receipt, for: challenge, action: action)
+    }
+    public func profile(key: Data, token: String) async throws -> WatchPage? {
+        defer { session.finishTasksAndInvalidate() }
+        guard let channel = ReturnChannel(key) else { return nil }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let challenge = try await request(path: "v1/return/challenge", data: Data(), retry: false, deadline: deadline)
+        guard let command = channel.profileCommand(token, challenge: challenge) else { return nil }
+        let receipt = try await request(path: "v1/return/press", data: command, retry: false, deadline: deadline)
+        return try channel.openPage(receipt, binding: command)
+    }
     public func cancel() { failure = CancellationError(); pump?.cancel(); pending.removeAll(); session.invalidateAndCancel() }
     public func abort() async {
         guard !abortRequested else { return }

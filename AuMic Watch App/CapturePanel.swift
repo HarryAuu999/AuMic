@@ -1,66 +1,79 @@
 import SwiftUI
 
-/// The stop control is outside scrolling telemetry and has its own stable layout.
+/// Place the controls relative to the physical dial, independent of the toolbar.
 struct CapturePanel: View {
     let phase: RecordingLifecycle.Phase
     let ready: Bool
-    let level: Float
+    let waveform: WaveformHistory
     let seconds: Double
     let received: Int
     var usesBluetooth = false
     let message: String
     let wakeBeforeStopping: Bool
     var preview = false
+    var pinchToStop = false
     var onStopPressChanged: (Bool) -> Void = { _ in }
     let onStop: () -> Void
     let onCancel: () -> Void
-    var showsDraftSend = false
-    var onSend: () -> Void = {}
 
     var body: some View {
-        VStack(spacing: 8) {
-            ScrollView {
-                VStack(spacing: 5) {
-                    Text(preview ? "布局预览 · 未录音" : phase == .finishing ? "已停录" : phase == .recording ? (ready ? "可以讲话" : "准备收音…") : phase.rawValue)
-                        .font(.headline).foregroundStyle(ready ? .green : .primary)
-                    ProgressView(value: level).tint(.green).accessibilityLabel("麦克风电平")
-                    Text(usesBluetooth ? String(format: "%.1f秒", seconds) : String(format: "%.1f秒 · 已收%d片", seconds, received))
-                        .font(.caption).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                    Text(wakeBeforeStopping && phase == .recording ? "仍在采集 · 抬腕唤醒后点停止" : message)
-                        .font(.caption2).fixedSize(horizontal: false, vertical: true)
-                    // Recovery is available while connecting or awaiting acknowledgement.
-                    if phase != .recording {
-                        Button("取消并恢复", action: onCancel)
-                            .accessibilityIdentifier("cancelCapture")
+        VStack(spacing: 9) {
+            if phase == .finishing {
+                TimelineView(.animation(minimumInterval: 0.15)) { time in
+                    let active = Int(time.date.timeIntervalSinceReferenceDate * 6) % 3
+                    HStack(spacing: 6) {
+                        ForEach(0..<3, id: \.self) { i in
+                            Rectangle().fill(Color(red: 0.61, green: 0.73, blue: 0.91))
+                                .frame(width: 5, height: 5).opacity(i == active ? 1 : 0.38)
+                        }
                     }
+                }.padding(.bottom, 16)
+                Text("等待传输完成").font(.system(size: 15, weight: .medium))
+            } else if phase == .connecting {
+                ConnectingView()
+            } else {
+                GeometryReader { geo in
+                    let center = geo.size.height / 2
+                    let x = geo.size.width / 2
+                    LiveMeter(history: waveform)
+                        .frame(width: 88, height: 30)
+                        .position(x: x, y: center - 30)
+                    Group {
+                        if ready {
+                            Text(String(format: "%02d:%02d", Int(seconds)/60, Int(seconds)%60))
+                                .font(.system(size: geo.size.width < 200 ? 28 : 30)).monospacedDigit()
+                        } else { Text("准备收音…").font(.callout) }
+                    }.position(x: x, y: center + 7)
+                    StopControl(phase: phase, pinchToStop: pinchToStop && ready, onStop: onStop, onPressChanged: onStopPressChanged)
+                        .equatable().fixedSize()
+                        .position(x: x, y: max(center + 48, geo.size.height - 57))
                 }
-                .frame(maxWidth: .infinity)
             }
-            StopControl(phase: phase, onStop: onStop, onPressChanged: onStopPressChanged)
-                .equatable()
-                .fixedSize(horizontal: false, vertical: true)
-            if showsDraftSend && (phase == .recording || phase == .finishing) {
-                DraftSendButton(action: onSend)
-            }
-        }
-        .padding(.horizontal, 8)
+        }.ignoresSafeArea()
     }
 }
 
-struct DraftSendButton: View {
-    let action: () -> Void
+private struct LiveMeter: View {
+    let history: WaveformHistory
+    @Environment(\.isLuminanceReduced) private var dimmed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: "paperplane")
-                .font(.body.weight(.semibold))
-                .frame(width: 44, height: 44)
-                .background(.quaternary, in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("发送")
-        .accessibilityHint("点按 Mac 上 Codex 的发送按钮")
+        TimelineView(.animation(minimumInterval: reduceMotion ? 0.1 : 1.0 / 30, paused: dimmed)) { _ in
+            let bars = history.bars(at: .now)
+            Canvas { context, size in
+                for (i, value) in bars.enumerated() {
+                    let x = size.width / 2 + CGFloat(i - 8) * 5.15
+                    let half = (1.25 + 23 * CGFloat(value)) / 2
+                    var path = Path()
+                    path.move(to: CGPoint(x: x, y: size.height / 2 - half))
+                    path.addLine(to: CGPoint(x: x, y: size.height / 2 + half))
+                    context.opacity = 0.56 + Double(i) * 0.027
+                    context.stroke(path, with: .color(Color(red: 0.212, green: 0.455, blue: 0.851)),
+                                   style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                }
+            }
+        }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -68,19 +81,19 @@ struct DraftSendButton: View {
 /// RecorderModel for its entire lifetime, so telemetry updates need not rebuild it.
 private struct StopControl: View, Equatable {
     let phase: RecordingLifecycle.Phase
+    let pinchToStop: Bool
     let onStop: () -> Void
     let onPressChanged: (Bool) -> Void
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.phase == rhs.phase }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.phase == rhs.phase && lhs.pinchToStop == rhs.pinchToStop }
 
     var body: some View {
         Button(action: onStop) {
-            Text(phase == .finishing ? "已停录，确认中" : phase == .connecting ? "准备中…" : "停止采集")
-                .font(.headline)
-                .frame(maxWidth: .infinity).frame(height: 56)
-                .contentShape(Rectangle())
-        }
+            RoundedRectangle(cornerRadius: 3).fill(Color(red: 1, green: 0.615, blue: 0.58))
+                .frame(width: 14, height: 14).frame(width: 50, height: 50).contentShape(Circle())
+        }.accessibilityLabel("停止录音")
         .buttonStyle(StopButtonStyle(enabled: phase == .recording, onPressChanged: onPressChanged))
+        .handGestureShortcut(.primaryAction, isEnabled: pinchToStop && phase == .recording)
         .disabled(phase != .recording)
         .accessibilityIdentifier("stopCapture")
     }
@@ -96,9 +109,8 @@ private struct StopButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(.white)
-            .background(enabled ? (configuration.isPressed ? Color.orange : Color.red) : Color.gray,
-                        in: RoundedRectangle(cornerRadius: 16))
-            .contentShape(Rectangle())
+            .background(configuration.isPressed ? Color.orange : Color(red: 0.19, green: 0.12, blue: 0.14), in: Circle())
+            .contentShape(Circle())
             .onChange(of: configuration.isPressed) { _, pressed in onPressChanged(pressed) }
     }
 }

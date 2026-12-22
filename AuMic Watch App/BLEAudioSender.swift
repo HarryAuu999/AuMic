@@ -22,8 +22,83 @@ import Foundation
     private var peripheral: CBPeripheral?
     private var stream: CBCharacteristic?
     private var status: CBCharacteristic?
-    private var draftSend: CBCharacteristic?
-    private var draftSendReply: Result<Void, ProtocolFailure>?
+    // Optional control I/O never changes readiness, flow control or audio errors.
+    private var control: CBCharacteristic?
+    private var receipt: CBCharacteristic?
+    private var keyResponse: Data?
+    private var keyWrite: Bool?
+    private var keyInFlight = false
+    private var keyUnavailable = false
+
+    private var modeCharacteristic: CBCharacteristic?
+    private var modeReply: Data?
+    private var readingMode = false
+    private var standbyHealth = BLEStandbyHealth()
+    var slowStandby: Bool {
+        connectionStage == "subscribed" && !keyInFlight && standbyHealth.needsReplacement(at: .now)
+    }
+    func idleMode() async throws -> Data? {
+        guard hasSubscribedLink, connectionStage == "subscribed", !readingMode, !keyInFlight,
+              !slowStandby, let peripheral, let modeCharacteristic else { return nil }
+        readingMode = true
+        defer { readingMode = false }
+        modeReply = nil
+        standbyHealth.startRead(at: .now)
+        peripheral.readValue(for: modeCharacteristic)
+        try await wait(until: .now.advanced(by: .seconds(1)), description: "未收到 Mac 状态") { modeReply != nil || slowStandby }
+        return modeReply
+    }
+
+    func pressReturn(key: Data, action: ReturnChannel.Action, until deadline: ContinuousClock.Instant) async throws -> Bool {
+        guard !Task.isCancelled, ContinuousClock.now < deadline, hasSubscribedLink, !keyInFlight, !keyUnavailable,
+              let channel = ReturnChannel(key), let peripheral else { return false }
+        keyInFlight = true
+        defer { keyInFlight = false }
+        do {
+            guard let control, let receipt, peripheral.maximumWriteValueLength(for: .withResponse) >= 32 else { return false }
+            keyResponse = nil
+            peripheral.readValue(for: control)
+            try await wait(until: deadline, description: "回车未确认") { keyResponse != nil }
+            guard hasSubscribedLink, self.peripheral === peripheral, let challenge = keyResponse, let command = channel.command(for: challenge, action: action) else { return false }
+            keyWrite = nil
+            peripheral.writeValue(command, for: control, type: .withResponse)
+            try await wait(until: deadline, description: "回车未确认") { keyWrite != nil }
+            guard keyWrite == true else { return false }
+            keyResponse = nil
+            peripheral.readValue(for: receipt)
+            try await wait(until: deadline, description: "回车未确认") { keyResponse != nil }
+            return channel.confirm(keyResponse ?? Data(), for: challenge, action: action)
+        } catch {
+            // Late callbacks cannot be attributed to a new key on this connection.
+            keyUnavailable = true
+            throw error
+        }
+    }
+    func profile(key: Data, token: String, until deadline: ContinuousClock.Instant) async throws -> WatchPage? {
+        guard !Task.isCancelled, ContinuousClock.now < deadline, hasSubscribedLink, !keyInFlight, !keyUnavailable,
+              let channel = ReturnChannel(key), let peripheral else { return nil }
+        keyInFlight = true
+        defer { keyInFlight = false }
+        do {
+            guard let control, let receipt, peripheral.maximumWriteValueLength(for: .withResponse) >= 32 else { return nil }
+            keyResponse = nil
+            peripheral.readValue(for: control)
+            try await wait(until: deadline, description: "配置未确认") { keyResponse != nil }
+            guard hasSubscribedLink, self.peripheral === peripheral, let challenge = keyResponse, let command = channel.profileCommand(token, challenge: challenge) else { return nil }
+            keyWrite = nil
+            peripheral.writeValue(command, for: control, type: .withResponse)
+            try await wait(until: deadline, description: "配置未确认") { keyWrite != nil }
+            guard keyWrite == true else { return nil }
+            keyResponse = nil
+            peripheral.readValue(for: receipt)
+            try await wait(until: deadline, description: "配置未确认") { keyResponse != nil }
+            return try channel.openPage(keyResponse ?? Data(), binding: command)
+        } catch {
+            // Late callbacks cannot be attributed to a new key on this connection.
+            keyUnavailable = true
+            throw error
+        }
+    }
     private var failure: (any Error)?
     private var ready = false
     private var connectionStage = "scan"
@@ -49,23 +124,35 @@ import Foundation
     private var progressReads = 0
     private var lastBlockedProgressReadFrame: Int?
     #if DEBUG
-    private var checkingProtectedWrite = false
-    private var protectedWriteRejected: Bool?
-    func probeProtectedWrite() async throws {
-        guard hasSubscribedLink, let peripheral, let draftSend else {
-            throw ProtocolFailure(503, "接收端未提供加密发送特征")
+    private var observingExistingLinks = false
+
+    /// Inspect Core Bluetooth's existing connections without scanning, connecting, or writing.
+    func observeExistingAudioLink() async throws -> (samples: Int, matches: Int) {
+        observingExistingLinks = true
+        central = CBCentralManager(delegate: self, queue: BluetoothSendActor.shared.queue)
+        defer {
+            central?.delegate = nil
+            central = nil
+            observingExistingLinks = false
         }
-        checkingProtectedWrite = true
-        protectedWriteRejected = nil
-        defer { checkingProtectedWrite = false }
-        // The receiver requires a 56-byte signed command. One byte exercises ATT
-        // encryption but is always rejected before dispatching a draft action.
-        peripheral.writeValue(Data([0]), for: draftSend, type: .withResponse)
-        try await wait(until: .now.advanced(by: .seconds(8)), description: "加密写入未收到回执") {
-            protectedWriteRejected != nil
+        try await wait(until: .now.advanced(by: .seconds(4)), description: "蓝牙管理器未就绪") {
+            central?.state == .poweredOn
         }
-        guard protectedWriteRejected == true else { throw ProtocolFailure(409, "加密写入未收到预期拒绝") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(45))
+        var samples = 0
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            guard let central, central.state == .poweredOn else {
+                throw ProtocolFailure(503, "手表蓝牙已不可用")
+            }
+            samples += 1
+            let matches = central.retrieveConnectedPeripherals(withServices: [service]).count
+            if matches > 0 { return (samples, matches) }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        return (samples, 0)
     }
+
     private var writeReadyCallbacks = 0
     private var writeBlockedSince: ContinuousClock.Instant?
     #endif
@@ -122,42 +209,11 @@ import Foundation
         try await prepareLink(until: .now.advanced(by: .seconds(4)))
     }
 
-    func sendDraft() async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        try await BLELinkPreparation.prepare(until: deadline) { try await prepareLink(until: $0) }
-        guard let peripheral, let draftSend else {
-            throw ProtocolFailure(503, "Mac 的 AuMic 版本不支持发送")
-        }
-        draftSendReply = nil
-        defer { draftSendReply = nil }
-        peripheral.writeValue(DraftSendCommand.make(token: LocalConfig.token), for: draftSend, type: .withResponse)
-        do {
-            try await wait(until: .now.advanced(by: .seconds(6)), description: "发送状态未知，请查看 Mac") {
-                draftSendReply != nil
-            }
-        } catch {
-            // Discard the connection so a late response cannot acknowledge a future tap.
-            cancel()
-            throw ProtocolFailure(504, "发送状态未知，请查看 Mac")
-        }
-        try draftSendReply?.get()
-    }
-
-    private static func draftFailure(_ error: any Error) -> ProtocolFailure {
-        let att = error as NSError
-        guard att.domain == CBATTErrorDomain else { return ProtocolFailure(503, "发送状态未知，请查看 Mac") }
-        let message: String = switch CBATTError.Code(rawValue: att.code) {
-        case .attributeNotFound: "当前没有可发送的草稿"
-        case .requestNotSupported: "请先把 Codex 对话放到前台"
-        case .insufficientAuthorization: "请检查 Mac 的 AuMic 辅助功能权限"
-        case .insufficientAuthentication, .insufficientEncryption: "蓝牙未建立加密连接，请查看 Mac"
-        case .insufficientResources: "请等听写结束后再点发送"
-        default: "发送状态未知，请查看 Mac"
-        }
-        return ProtocolFailure(409, message)
-    }
-
     func connect(until deadline: ContinuousClock.Instant) async throws {
+        try Task.checkCancellation()
+        // A tap may take ownership before the idle poll hands off its result.
+        let replacingSlowStandby = slowStandby
+        if replacingSlowStandby { cancel() }
         let wasPrepared = hasSubscribedLink
         #if DEBUG
         var attempts = 0
@@ -191,6 +247,7 @@ import Foundation
         }
         #if DEBUG
         connectionTimings["usedPreparedLink"] = String(wasPrepared)
+        if replacingSlowStandby { connectionTimings["slowStandbyReplaced"] = "tap" }
         #endif
         connectionStage = "begin"
         markConnection("beginSentMs")
@@ -300,6 +357,8 @@ import Foundation
         lastBlockedProgressReadFrame = nil
         peakQueueFrames = 0
         stopToAckMS = 0
+
+        standbyHealth.didSubscribe(at: .now)
         connectionStage = "subscribed"
         connectionRoute = "reused"
         connectionStartedAt = .now
@@ -319,7 +378,10 @@ import Foundation
         peripheral = nil
         stream = nil
         status = nil
-        draftSend = nil
+        modeCharacteristic = nil
+        standbyHealth = BLEStandbyHealth()
+        control = nil
+        receipt = nil
         central = nil
         quickConnectDeadline = nil
     }
@@ -416,6 +478,9 @@ import Foundation
         guard central === self.central else { return }
         switch central.state {
         case .poweredOn:
+            #if DEBUG
+            if observingExistingLinks { return }
+            #endif
             guard self.peripheral == nil else { return }
             let inCooldown = Self.retryCachedReceiverAfter.map { $0 > ContinuousClock.now } ?? false
             if useCachedReceiver, !inCooldown, connectionRoute == "scan",
@@ -499,7 +564,7 @@ import Foundation
         }
         markConnection("serviceDiscoveredMs")
         peripheral.discoverCharacteristics([CBUUID(string: BLEAudioWire.stream), CBUUID(string: BLEAudioWire.status),
-                                            CBUUID(string: BLEAudioWire.draftSend)], for: match)
+            CBUUID(string: ReturnChannel.control), CBUUID(string: ReturnChannel.receipt), CBUUID(string: ReturnChannel.mode)], for: match)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: (any Error)?) {
@@ -510,9 +575,11 @@ import Foundation
             rejectConnection(ProtocolFailure(503, "Mac 的 AuMic 蓝牙服务不完整"))
             return
         }
+        modeCharacteristic = service.characteristics?.first { $0.uuid == CBUUID(string: ReturnChannel.mode) }
+        control = service.characteristics?.first { $0.uuid == CBUUID(string: ReturnChannel.control) }
+        receipt = service.characteristics?.first { $0.uuid == CBUUID(string: ReturnChannel.receipt) }
         self.stream = stream
         self.status = status
-        draftSend = service.characteristics?.first { $0.uuid == CBUUID(string: BLEAudioWire.draftSend) }
         connectionStage = "subscribe"
         markConnection("characteristicsDiscoveredMs")
         peripheral.setNotifyValue(true, for: status)
@@ -525,21 +592,15 @@ import Foundation
             rejectConnection(ProtocolFailure(503, "Mac 未接受蓝牙状态订阅"))
             return
         }
+        standbyHealth.didSubscribe(at: .now)
         connectionStage = "subscribed"
         markConnection("subscribedMs")
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: (any Error)?) {
         guard peripheral === self.peripheral else { return }
-        if characteristic.uuid == draftSend?.uuid {
-            #if DEBUG
-            if checkingProtectedWrite {
-                let att = error as NSError?
-                protectedWriteRejected = att?.domain == CBATTErrorDomain && att?.code == CBATTError.Code.writeNotPermitted.rawValue
-                return
-            }
-            #endif
-            draftSendReply = error.map { .failure(Self.draftFailure($0)) } ?? .success(())
+        if characteristic === control {
+            if keyInFlight { keyWrite = error == nil }
             return
         }
         guard characteristic.uuid == stream?.uuid else { return }
@@ -556,6 +617,17 @@ import Foundation
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: (any Error)?) {
+        if peripheral === self.peripheral, characteristic === modeCharacteristic {
+            if readingMode && connectionStage == "subscribed", error == nil, let value = characteristic.value, !value.isEmpty {
+                standbyHealth.response(at: .now)
+                modeReply = value
+            }
+            return
+        }
+        if peripheral === self.peripheral, characteristic === control || characteristic === receipt {
+            if keyInFlight { keyResponse = error == nil ? characteristic.value ?? Data() : Data() }
+            return
+        }
         guard ready, peripheral === self.peripheral, characteristic.uuid == status?.uuid else { return }
         let packet = characteristic.value.flatMap { try? BLEAudioWire.read($0) }
         if startupReadiness != nil, error != nil || packet?.kind != .failed {
@@ -586,7 +658,7 @@ import Foundation
             }
         case .failed:
             let message = packet.payload == Data([BLEAudioWire.microphoneRecoveryRequired])
-                ? "请在 Mac 上检查 Codex 听写并恢复麦克风"
+                ? "请在 Mac 上检查听写并恢复麦克风"
                 : "蓝牙录音未完成，请查看 Mac"
             failure = ProtocolFailure(409, message)
         default: break

@@ -24,6 +24,42 @@ public enum BLELinkPreparation {
     }
 }
 
+/// Observe the existing idle status read. Never delay a recording to take a sample.
+/// A fresh subscription gets its ordinary first read timeout; only a link that
+/// previously worked can trigger a proactive replacement.
+public struct BLEStandbyHealth: Sendable {
+    private var sent: ContinuousClock.Instant?
+    private var subscribed: ContinuousClock.Instant?
+    private var eligible = false
+    private var slow = false
+    public static let slowAfter: Duration = .milliseconds(350)
+
+    public init() {}
+    public mutating func didSubscribe(at now: ContinuousClock.Instant) {
+        self = Self()
+        subscribed = now
+    }
+    public mutating func startRead(at now: ContinuousClock.Instant) {
+        // A standby link may have been idle since subscription without any UI poll.
+        // A replacement that never answers its first poll must not reconnect in a loop.
+        if let subscribed {
+            eligible = subscribed.duration(to: now) >= .seconds(4)
+            self.subscribed = nil
+        }
+        sent = now
+    }
+    public mutating func response(at now: ContinuousClock.Instant) {
+        guard let sent else { return }
+        slow = sent.duration(to: now) >= Self.slowAfter
+        self.sent = nil
+        if !slow { eligible = true }
+    }
+    public func needsReplacement(at now: ContinuousClock.Instant) -> Bool {
+        guard eligible else { return false }
+        return slow || (sent.map { $0.duration(to: now) >= Self.slowAfter } ?? false)
+    }
+}
+
 /// A successful begin can arrive while the link still uses its idle connection interval.
 /// Observe two separate round trips before asking the live microphone to fill the queue.
 public struct BLEStartupReadiness: Sendable {

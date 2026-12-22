@@ -44,7 +44,7 @@ final class InputRecoveryWatcher {
         let journal = ReceiverModel.recoveryJournal(in: URL(fileURLWithPath: directory, isDirectory: true))
         let mode = InputMode(journal: journal, target: InputDevices.inputUID,
                              current: InputDevices.current, select: InputDevices.select)
-        try mode.restore(generation: generation)
+        try mode.restoreAfterWatchMode(generation: generation)
     }
 
     deinit { finish() }

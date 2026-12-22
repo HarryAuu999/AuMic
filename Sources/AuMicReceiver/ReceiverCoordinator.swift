@@ -70,12 +70,17 @@ struct ReceiverSnapshot: Sendable {
     var needsRecovery = false
     var online = false
     var inputUID = "未知"
+    var inputName = "正在识别麦克风"
+    var microphone: MicrophoneRoute = .blackHole
     var linkState: DictationLink.State = .disabled
     var feedback = ""
     var busy = false
     var automatic = true
+    var target: DictationTarget = .codex
+    var watchSwitchOn: Bool { prepared || needsRecovery }
+    var canToggleWatch: Bool { !busy && (watchSwitchOn || (online && !pending)) }
     var recoveryTitle: String {
-        linkState == .uncertain ? "无法确认 Codex 听写状态" : "需要恢复原麦克风"
+        linkState == .uncertain ? "无法确认 \(target.name) 听写状态" : "麦克风切换未完成"
     }
     var dictationSettingsLocked: Bool { busy || needsRecovery || linkState == .uncertain }
 }
@@ -87,11 +92,20 @@ struct ReceiverDictationSettings: Equatable, Sendable {
     var automatic = true
     var shortcut = "⇧⌘D"
     var bringForward = false
+    static let targetKey = "DictationTarget"
+    var target: DictationTarget = .codex
+    var shouldActivate: Bool {
+        if case .custom(let p) = target { return !target.global && p.activate }
+        return target == .codex && bringForward
+    }
 
     static func saved(in defaults: UserDefaults) -> Self {
-        Self(automatic: defaults.object(forKey: automaticKey) as? Bool ?? true,
+        let profiles = DictationProfile.list(defaults.data(forKey: DictationProfile.storage) ?? Data())
+        let resolved = DictationTarget.resolve(defaults.string(forKey: targetKey) ?? "Codex", profiles: profiles)
+        return Self(automatic: resolved != nil && (defaults.object(forKey: automaticKey) as? Bool ?? true),
              shortcut: defaults.string(forKey: shortcutKey) ?? "⇧⌘D",
-             bringForward: defaults.bool(forKey: bringForwardKey))
+             bringForward: defaults.bool(forKey: bringForwardKey),
+             target: resolved ?? .codex)
     }
 }
 
@@ -130,17 +144,26 @@ final class ReceiverCoordinator: @unchecked Sendable {
     private var receiveActivity: (any NSObjectProtocol)?
     private var settings: ReceiverDictationSettings
     private var pendingSettings: ReceiverDictationSettings?
-    private let endpoint: DictationEndpoint
+    private let endpointOverride: DictationEndpoint?
+    private var inputLabel: (uid: String, name: String)?
+    private var observationUID: String
+    private var endpoint: DictationEndpoint {
+        endpointOverride ?? .live(inputUID: observationUID, target: settings.target)
+    }
     private var link = DictationLink(toggle: {})
     private var startedTarget: (pid: pid_t, reader: DictationAudioClient)?
-    private var draftSendTask: Task<Void, Never>?
+    private var returnChannel: ReturnChannel?
+    private let returnKeyFile: URL
+    private let httpPeer = UUID()
+    private let postReturn: @Sendable () -> Bool
     private var dictationTask: Task<Void, Never>?
     private var startPermit: DictationStartPermit?
     private var inputSessionID: String?
     private var interruptedStart: String?
     private var dictationFailures: [String: String] = [:]
-    private let mode: InputMode
-    private let configuredInputUID: String?
+    private var mode: InputMode
+    private let makeMode: (String) -> InputMode
+    private var configuredInputUID: String?
     private let managed: Bool
     private let switchInputPerRecording: Bool
     private var manualPrepared = false
@@ -167,26 +190,35 @@ final class ReceiverCoordinator: @unchecked Sendable {
          settings: ReceiverDictationSettings = ReceiverDictationSettings(),
          inputUID: String = InputDevices.inputUID, endpoint: DictationEndpoint? = nil,
          inputMode: InputMode? = nil, outputs: LiveOutputs? = nil,
+         modeFactory: ((String) -> InputMode)? = nil,
+         postReturn: @escaping @Sendable () -> Bool = DictationShortcut.pressReturn,
          playbackBufferArguments: [String] = CommandLine.arguments,
          queue: DispatchQueue = DispatchQueue(label: "AuMic.receiver"),
          update: @escaping @Sendable (ReceiverSnapshot) -> Void) throws {
         self.queue = queue
+        self.postReturn = postReturn
         shortBufferOnBothTransports = playbackBufferArguments.contains("--d-short-buffer")
         shortBufferOnBluetooth = !playbackBufferArguments.contains("--ble-standard-buffer")
         self.managed = managed
         self.switchInputPerRecording = switchInputPerRecording
         self.saveDiagnostics = saveDiagnostics
         self.settings = settings
-        self.endpoint = endpoint ?? .codex(inputUID: inputUID)
+        self.endpointOverride = endpoint
+        observationUID = inputUID
         let dataDirectory = directory.deletingLastPathComponent()
+        returnKeyFile = dataDirectory.appendingPathComponent("return.key")
         let watcher = managed && Bundle.main.bundleIdentifier == "com.harry.aumic.mac"
             ? Bundle.main.executableURL.map { InputRecoveryWatcher(executable: $0, directory: dataDirectory) }
             : nil
         configuredInputUID = inputMode == nil ? inputUID : nil
-        mode = inputMode ?? InputMode(journal: dataDirectory.appendingPathComponent("input-recovery.json"),
-                                      target: inputUID, current: InputDevices.current, select: InputDevices.select,
+        let factory: (String) -> InputMode = modeFactory ?? { uid in
+            InputMode(journal: dataDirectory.appendingPathComponent("input-recovery.json"),
+                                      target: uid, current: InputDevices.current, select: InputDevices.select,
                                       beforeSwitch: { try watcher?.arm(generation: $0) },
                                       afterRecovery: { watcher?.finish() })
+        }
+        makeMode = factory
+        mode = inputMode ?? factory(inputUID)
         self.host = host; self.port = port; self.token = token; self.update = update
         let outputs = outputs ?? outputUID.map { LiveOutputs(deviceUID: $0) }
         live = outputs
@@ -236,19 +268,20 @@ final class ReceiverCoordinator: @unchecked Sendable {
         dictationTask = Task { @MainActor [weak self] in
             var postedAt: ContinuousClock.Instant?
             do {
-                if settings.bringForward { try await endpoint.activate() }
+                if settings.shouldActivate { try await endpoint.activate() }
                 let baseline = try endpoint.observe()
                 guard baseline.readers.isEmpty else {
-                    throw ProtocolFailure(409, "Codex 已在收音，请先结束当前听写")
+                    throw ProtocolFailure(409, "听写应用已在收音，请先结束当前听写")
                 }
                 try Task.checkCancellation()
-                let (pid, reader) = try await endpoint.startConfirmed(since: baseline) {
+                let (pid, reader) = try await endpoint.startConfirmed(since: baseline, target: settings.target) {
                     let pid = try permit.post { try endpoint.start(settings.shortcut) }
                     postedAt = .now
                     return pid
                 }
                 self?.completeDictationStart(id: id, target: (pid, reader), error: nil, shortcutElapsed: postedAt?.duration(to: .now))
             } catch {
+                if settings.target.holdsKey, postedAt != nil { DictationShortcut.held.finish() }
                 self?.completeDictationStart(id: id, target: nil, error: error.localizedDescription,
                                              shortcutElapsed: postedAt?.duration(to: .now), confirmedIdle: (error as? DictationStartObservationError) == .idle)
             }
@@ -288,22 +321,24 @@ final class ReceiverCoordinator: @unchecked Sendable {
         traceDictation(playbackFailed ? "playback_failed" : "playback_finished", id: id)
         let option = settings.shortcut
         let endpoint = endpoint
+        let holding = settings.target.holdsKey
         let target = startedTarget
         dictationTask = Task { @MainActor [weak self] in
             let failure: String?
             do {
                 guard let target else { throw ProtocolFailure(409, "无法确认本段听写的音频客户端") }
                 try Task.checkCancellation()
-                let observed = try endpoint.observe()
-                if !observed.hasStopped(target.reader) {
+                if holding {
+                    try endpoint.stop(option, target.pid)
+                } else if case let observed = try endpoint.observe(), !observed.hasStopped(target.reader) {
                     guard observed.watchReaders == [target.reader] else {
-                        throw ProtocolFailure(409, "Codex 的读麦状态已变化，请检查听写")
+                        throw ProtocolFailure(409, "听写应用的读麦状态已变化，请检查听写")
                     }
                     try endpoint.stop(option, target.pid)
                 }
                 try await endpoint.waitForStop(target.reader)
                 failure = nil
-            } catch { failure = error.localizedDescription }
+            } catch { if holding { DictationShortcut.held.finish() }; failure = error.localizedDescription }
             self?.queue.async { [weak self] in
                 guard let self, self.link.sessionID == id, self.link.state == .stopping else { return }
                 self.dictationTask = nil
@@ -340,8 +375,19 @@ final class ReceiverCoordinator: @unchecked Sendable {
             Self.timingLog.info("Dictation timing phase=\(phase, privacy: .public) sessionID=\(id, privacy: .public) uptimeNs=\(uptime, privacy: .public) operationMs=\(elapsed, privacy: .public)")
         }
     }
+    private var interruptedHold: String?
     private func failDictation(id: String) {
         guard inputSessionID == id else { return }
+        if settings.target.holdsKey, interruptedHold != id, link.sessionID == id {
+            // A disconnected sender cannot end a held key if playback callbacks also stall.
+            interruptedHold = id
+            queue.asyncAfter(deadline: .now() + .seconds(5)) { [weak self] in
+                guard let self, self.inputSessionID == id, self.link.sessionID == id,
+                      self.link.state == .draining else { return }
+                self.live?.cancel(id: id)
+                self.stopDictation(id: id, playbackFailed: true)
+            }
+        }
         switch link.state {
         case .starting where link.sessionID == id:
             if interruptedStart == nil {
@@ -394,7 +440,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
         let requested = ContinuousClock.now
         queue.async { [self] in
             do {
-                guard managed, !prepared, !mode.pending else { return }
+                guard !quitting, managed, !prepared, !mode.pending else { return }
                 guard let live else { throw ProtocolFailure(503, "请检查实时输出配置") }
                 guard !busy else { throw ProtocolFailure(409, "请先停止录音并等待尾音") }
                 if configuredInputUID != nil { _ = try InputDevices.virtual(live.deviceUID, scope: kAudioObjectPropertyScopeOutput) }
@@ -402,6 +448,8 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 let timingID = UUID().uuidString
                 try prepareInput(id: timingID)
                 manualPrepared = true
+                // Optional per-mode authority. Missing/bad keys never prevent recording.
+                returnChannel = (try? Data(contentsOf: returnKeyFile)).flatMap(ReturnChannel.init)
                 feedback = ""
                 traceDictation("manual_input_mode_ready", id: timingID, operationStarted: requested)
             } catch { feedback = error.localizedDescription }
@@ -418,19 +466,64 @@ final class ReceiverCoordinator: @unchecked Sendable {
             _ = try InputDevices.virtual(configuredInputUID, scope: kAudioObjectPropertyScopeInput)
         }
     }
+    private func leaveInputMode() throws {
+        manualPrepared = false
+        returnChannel = nil
+        try mode.restoreAfterWatchMode()
+        inputSessionID = nil
+        if automatic { try link.arm() }
+        startedTarget = nil
+        feedback = ""
+    }
     func exitMode(completion: (@Sendable () -> Void)? = nil) {
         queue.async { [self] in
             defer { completion?() }
             guard !busy else { feedback = "请先停止录音并等待尾音"; publish(nil); return }
-            manualPrepared = false
-            do {
-                try mode.restore()
-                inputSessionID = nil
-                if automatic { try link.arm() }
-                startedTarget = nil
-                feedback = ""
-            } catch { feedback = "恢复原麦克风失败：\(error.localizedDescription)" }
+            do { try leaveInputMode() }
+            catch { feedback = "无法切换麦克风，请在系统设置中选取可用输入，或再次关闭手表收音。" }
             publish(nil)
+        }
+    }
+
+    enum QuitResult: Sendable, Equatable {
+        case recording(String), ready, failed(String)
+    }
+    private var quitting = false
+
+    func requestQuit(ending confirmedID: String?, completion: @escaping @Sendable (QuitResult) -> Void) {
+        queue.async { [self] in
+            // Confirmation applies to exactly one recording, even if the Watch restarted.
+            if let id = store.capturingID, !bluetooth.hasStopMarker(for: id) {
+                guard confirmedID == id else { completion(.recording(id)); return }
+                store.interruptActive(reason: "用户在 Mac 结束收音并退出")
+            }
+            quitting = true
+            finishQuit(until: .now.advanced(by: .seconds(10)), completion: completion)
+        }
+    }
+
+    private func finishQuit(until deadline: ContinuousClock.Instant,
+                            completion: @escaping @Sendable (QuitResult) -> Void) {
+        publish(nil)
+        if busy || link.state == .requested || link.state == .draining {
+            guard ContinuousClock.now < deadline else {
+                quitting = false
+                completion(.failed("声音或听写还没结束。请检查听写应用，稍后重试。"))
+                return
+            }
+            queue.asyncAfter(deadline: .now() + .milliseconds(100)) { [self] in
+                finishQuit(until: deadline, completion: completion)
+            }
+            return
+        }
+        do {
+            try leaveInputMode()
+            completion(.ready)
+        } catch {
+            quitting = false
+            feedback = "恢复原麦克风失败：\(error.localizedDescription)"
+            publish(nil)
+            completion(.failed(feedback))
         }
     }
     func start() {
@@ -446,17 +539,70 @@ final class ReceiverCoordinator: @unchecked Sendable {
             self.timer = timer; timer.resume()
             if managed {
                 observeInputChanges()
-                if let live {
-                    outputDeviceObserver = OutputDeviceObserver(uid: live.deviceUID, queue: queue) { [weak self] online in
-                        self?.audioDevicesChanged(outputOnline: online)
-                    }
-                }
+                observeOutput()
                 bluetooth.start(server: self, queue: queue, token: token)
             }
             let http = HTTPServer(queue: queue, receiver: self)
             self.http = http
             http.start(host: host, port: port)
 
+        }
+    }
+
+    private func observeOutput() {
+        guard let live, timer != nil else { return }
+        let uid = live.deviceUID
+        outputDeviceObserver = OutputDeviceObserver(uid: uid, queue: queue) { [weak self] online in
+            guard let self, self.live?.deviceUID == uid, self.timer != nil else { return }
+            self.audioDevicesChanged(outputOnline: online)
+        }
+    }
+
+    // The same serial queue owns admission, route changes and the playback graph.
+    // Never tear down the Watch transport to change devices.
+    func switchMicrophone(to route: MicrophoneRoute,
+                          validate: @escaping @Sendable (MicrophoneRoute) throws -> Void = { try $0.validate() },
+                          completion: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            var committed = false
+            defer { publish(nil); completion(committed) }
+            guard !quitting, managed, let live, !busy, live.activeSessionID == nil,
+                  !needsInputRecovery, link.state != .uncertain else {
+                feedback = "请等本段收音和听写结束，或先恢复原麦克风"
+                return
+            }
+            let previous = mode
+            let wasPrepared = manualPrepared
+            let next = makeMode(route.input)
+            do {
+                try validate(route)
+                if wasPrepared {
+                    try previous.requireTargetInput(message: "Mac 输入已更改，请重新开启收音")
+                    try previous.restore()
+                    manualPrepared = false
+                    do {
+                        try next.prepare()
+                    } catch {
+                        // A failed prepare can still own a recovery journal. Resolve it
+                        // before trying the previous device, never overwrite that journal.
+                        try next.restore()
+                        try previous.prepare()
+                        manualPrepared = true
+                        throw error
+                    }
+                    manualPrepared = true
+                }
+                mode = next
+                observationUID = route.input
+                if configuredInputUID != nil { configuredInputUID = route.input }
+                live.switchDevice(to: route.output)
+                feedback = ""
+                committed = true
+                observeOutput()
+            } catch {
+                if !manualPrepared { returnChannel = nil }
+                feedback = "未切换到" + route.name + "。" + error.localizedDescription
+            }
         }
     }
 
@@ -488,7 +634,8 @@ final class ReceiverCoordinator: @unchecked Sendable {
     func stop() {
         queue.async { [self] in
             dictationTask?.cancel()
-            draftSendTask?.cancel()
+            Task { @MainActor in DictationShortcut.held.finish() }
+            returnChannel = nil
             bluetooth.stop()
             outputDeviceObserver = nil
             if let inputChangeListener {
@@ -539,6 +686,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
                     if try mode.relinquishIfInputChanged() {
                         let changedWhilePrepared = manualPrepared
                         manualPrepared = false
+                        returnChannel = nil
                         inputSessionID = nil
                         startedTarget = nil
                         if automatic { try link.arm() }
@@ -549,17 +697,23 @@ final class ReceiverCoordinator: @unchecked Sendable {
             let uid = current ?? "未知"
             let state = !prepared && link.state != .uncertain ? "手表收音模式已关闭"
                 : automatic ? link.detail : "手表收音模式已开启"
-            snapshot.route = [feedback, listening ? "Wi-Fi 在线" : "Wi-Fi 离线", bluetooth.message, "输入 " + uid, state]
+            if inputLabel?.uid != uid {
+                inputLabel = (uid, InputDevices.displayName(uid))
+            }
+            snapshot.inputName = inputLabel?.name ?? "暂时无法识别麦克风"
+            snapshot.route = [feedback, listening ? "Wi-Fi 在线" : "Wi-Fi 离线", bluetooth.message, "输入 " + snapshot.inputName, state]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             snapshot.prepared = prepared
             snapshot.pending = mode.pending
             snapshot.needsRecovery = needsInputRecovery
             snapshot.online = timer != nil
             snapshot.inputUID = uid
+            if let live { snapshot.microphone = MicrophoneRoute(input: mode.target, output: live.deviceUID) }
             snapshot.linkState = link.state
             snapshot.feedback = feedback
             snapshot.busy = isBusy(playback: playback)
             snapshot.automatic = automatic
+            snapshot.target = settings.target
         }
         update(snapshot)
         return playback
@@ -579,6 +733,9 @@ final class ReceiverCoordinator: @unchecked Sendable {
         }
         guard r.headers["authorization"] == "Bearer \(token)" else { throw ProtocolFailure(401, "认证失败，请重新准备Watch配置") }
         guard r.method == "POST" else { throw ProtocolFailure(405, "需要POST") }
+        if r.path == "/v1/mode", r.body.isEmpty { return watchStatus }
+        if r.path == "/v1/return/challenge", r.body.isEmpty, let data = returnChallenge(httpPeer) { return data }
+        if r.path == "/v1/return/press", let data = receiveReturn(r.body, peer: httpPeer) { return data }
         let parts = r.path.split(separator: "/").map(String.init)
         let decoder = JSONDecoder()
         if parts == ["v1", "sessions"] {
@@ -631,31 +788,81 @@ final class ReceiverCoordinator: @unchecked Sendable {
                                       endIncomplete: sink.endIncomplete(reason:audio:)))
     }
 
-    func pressDraftSend(_ command: DraftSendCommand, reply: @escaping @Sendable (CBATTError.Code) -> Void) {
-        guard timer != nil, !busy, link.state != .uncertain, draftSendTask == nil else {
-            reply(.insufficientResources)
-            return
+    func returnChallenge(_ peer: UUID) -> Data? {
+        guard manualPrepared, let challenge = returnChannel?.issue(for: peer), !challenge.isEmpty else { return nil }
+        return challenge
+    }
+
+    private var watchTargets: [DictationTarget] {
+        let saved = DictationProfile.list(UserDefaults.standard.data(forKey: DictationProfile.storage) ?? Data())
+        return ["Codex", "Chatterfly"].compactMap { DictationTarget.resolve($0, profiles: saved) }
+            + saved.filter { !["Codex", "Chatterfly"].contains($0.identity) }.map(DictationTarget.custom)
+    }
+    private func item(_ target: DictationTarget) -> WatchChoice {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let identity: String
+        if case .custom(let p) = target { identity = (try? encoder.encode(p).base64EncodedString()) ?? p.identity }
+        else { identity = target.rawValue }
+        return WatchChoice(identity, target == .codex ? "Codex 听写" : target.name)
+    }
+    private var watchPages: [WatchPage] {
+        returnChannel?.pages(watchTargets.map(item), active: automatic ? item(settings.target) : nil) ?? []
+    }
+    var watchStatus: Data {
+        let mode = watchMode
+        guard manualPrepared, let page = watchPages.first, let payload = try? returnChannel?.seal(page, binding: mode) else { return mode }
+        return mode + payload
+    }
+    private func applyWatchChoice(_ choice: ReceiverDictationSettings) -> Bool {
+        pendingSettings = choice
+        publish(nil)
+        guard settings == choice else { return false }
+        if Bundle.main.bundleIdentifier == "com.harry.aumic.mac" {
+            UserDefaults.standard.set(choice.target.rawValue, forKey: ReceiverDictationSettings.targetKey)
+            UserDefaults.standard.set(choice.automatic, forKey: ReceiverDictationSettings.automaticKey)
         }
-        let endpoint = endpoint
-        draftSendTask = Task { @MainActor [weak self] in
-            let result = CodexDraftSender.press(expiresAt: command.expiresAt) {
-                endpoint.canSendDraft(until: command.expiresAt)
+        return true
+    }
+    func receiveReturn(_ packet: Data, peer: UUID) -> Data? {
+        guard !quitting, manualPrepared, !busy, !needsInputRecovery, pendingSettings == nil else { return nil }
+        let pages = watchPages
+        let targets = watchTargets
+        if let reply = returnChannel?.acceptProfile(packet, peer: peer,
+            options: targets.map { item($0).id } + pages.compactMap(\.next), execute: { token in
+            if let i = pages.firstIndex(where: { $0.next == token }), i+1 < pages.count { return pages[i+1] }
+            guard let target = targets.first(where: { item($0).id == token }) else { return nil }
+            var choice = settings
+            choice.target = target
+            choice.automatic = true
+            return applyWatchChoice(choice) ? watchPages.first : nil
+        }) { return reply }
+        return returnChannel?.accept(packet, from: peer) { action in
+            guard !quitting, manualPrepared, !busy, !needsInputRecovery, pendingSettings == nil else { return false }
+            if action == .enter { return postReturn() }
+            var choice = settings
+            choice.automatic = action != .manual
+            if choice.automatic {
+                let id = action == .codex ? "Codex" : "Chatterfly"
+                guard let preset = targets.first(where: { $0.rawValue == id && $0.bundle == (action == .codex ? DictationTarget.codex.bundle : DictationTarget.chatterfly.bundle) }) else { return false }
+                choice.target = preset
             }
-            let status: CBATTError.Code = switch result {
-            case .pressed: .success
-            case .disabled: .attributeNotFound
-            case .noEditor, .targetChanged: .requestNotSupported
-            case .noButton, .ambiguous, .searchLimit, .unsupported: .attributeNotFound
-            case .notFrontmost: .requestNotSupported
-            case .noPermission: .insufficientAuthorization
-            case .unconfirmed: .unlikelyError
-            }
-            self?.queue.async { [weak self] in
-                self?.draftSendTask = nil
-                reply(status)
-            }
+            return applyWatchChoice(choice)
         }
     }
+
+    var watchMode: Data {
+        // Legacy watches can only name the two presets. Show their generic microphone page.
+        let action: ReturnChannel.Action
+        switch settings.target {
+        case .codex where automatic: action = .codex
+        case .chatterfly where automatic: action = .chatterfly
+        default: action = .manual
+        }
+        return Data([manualPrepared ? action.rawValue : 0])
+    }
+
+    func forgetReturn(_ peer: UUID) { returnChannel?.invalidate(peer) }
 
     func uploadedBLE(id: String) { link.uploaded(id: id) }
 
@@ -664,8 +871,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
     // Both transports retry through this gate. Replaying an existing HTTP key
     // must not re-arm dictation or switch the input a second time.
     private func admitNewRecording() throws {
-        guard draftSendTask == nil else { throw ProtocolFailure(409, "请等待发送操作结束") }
-        guard prepared else { throw ProtocolFailure(409, "请先在 Mac 进入手表收音模式") }
+        guard !quitting, prepared else { throw ProtocolFailure(409, "请先在 Mac 进入手表收音模式") }
         if manualPrepared {
             try mode.requireTargetInput(message: "Mac 输入已改选，请退出后重新进入手表收音模式")
         }
@@ -674,7 +880,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 // A new Watch start is an explicit retry. Recheck before posting any toggle.
                 let observed = try endpoint.observe()
                 guard observed.readers.isEmpty else {
-                    throw ProtocolFailure(409, "Codex 仍在收音，请先结束听写再在手表重试")
+                    throw ProtocolFailure(409, "听写应用仍在收音，请先结束听写再在手表重试")
                 }
                 if let previous = inputSessionID { try restoreInput(id: previous) }
                 try link.arm()
