@@ -1091,3 +1091,29 @@ func r1UnappliedRequestCanCloseOrQuit(quit: Bool) async throws {
     f.queue.sync {} // The device write precedes journal cleanup.
     #expect(!FileManager.default.fileExists(atPath: f.directory.appendingPathComponent("input-recovery.json").path))
 }
+
+@Test(arguments: [false, true], [false, true])
+func shutdownOwnsReleaseWithoutPlaybackCallbacks(late: Bool, hold: Bool) async throws {
+    let f = try RecordingFixture(hold: hold)
+    let id = try f.create()
+    try f.sendAudio(id: id)
+    try await f.waitFor { f.link == .requested }
+    #expect(try !f.stop(id: id))
+    let callbacks = f.playback.callbacks
+    #expect(callbacks.count == 2)
+    f.server.stop()
+    f.queue.sync {}
+    try await f.waitFor { f.link == .ended && !f.pending }
+    #expect(f.signals == [InputDevices.inputUID, "start", "stop", "original"])
+    f.queue.sync { f.server.startSessionClock() }
+    let next = try f.create()
+    try f.sendAudio(id: next)
+    try await f.waitFor { f.link == .requested }
+    if late { callbacks.forEach { $0() } }
+    f.queue.sync {}
+    #expect(f.link == .requested && f.signals.last == "start")
+    #expect(try !f.stop(id: next))
+    f.playback.playTail()
+    try await f.waitFor { f.link == .ended && !f.pending }
+    #expect(f.signals.filter { $0 == "stop" }.count == 2)
+}

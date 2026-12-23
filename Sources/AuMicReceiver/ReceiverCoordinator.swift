@@ -669,8 +669,11 @@ final class ReceiverCoordinator: @unchecked Sendable {
     }
     func stop() {
         queue.async { [self] in
-            dictationTask?.cancel()
-            Task { @MainActor in DictationShortcut.held.finish() }
+            guard !stopped else { return }
+            stopped = true
+            // Internal shutdown discards outstanding playback. Keep the confirmed
+            // reader's single stop task alive, including an in-flight start result.
+            if let id = live?.activeSessionID { live?.cancel(id: id) }
             returnChannel = nil
             bluetooth.stop()
             outputDeviceObserver = nil
