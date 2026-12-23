@@ -315,7 +315,10 @@ final class LivePCMOutput: PCMConsumer {
         }
         if stalled { retire() }
     }
-    func snapshot() -> PlaybackSnapshot {
+    func snapshot() -> PlaybackSnapshot { state.value.withLock { $0.progress.snapshot } }
+
+    // Only the receiver queue services the graph. Reading progress never runs device code.
+    func advance() -> PlaybackSnapshot {
         let phase = state.value.withLock { $0.progress.snapshot.state }
         if phase != "drained", phase != "failed" {
             do { try device.validate(); try pump(); checkDrainProgress() }
@@ -350,7 +353,6 @@ final class LiveOutputs {
         self.makeDevice = makeDevice
     }
     func create(id: String) throws -> any PCMConsumer {
-        _ = snapshots
         if let active {
             guard active.id == id else { throw ProtocolFailure(409, "上一段尾音尚未播完") }
             return active.output
@@ -377,15 +379,17 @@ final class LiveOutputs {
     func cancel(id: String) {
         if let active, active.id == id { active.output.cancel() }
     }
+    func advance() {
+        guard let active else { return }
+        let item = active.output.advance()
+        guard item.state == "drained" || item.state == "failed" else { return }
+        self.active = nil
+        recent.append(item)
+        if recent.count > SessionStore.recentSessionLimit { recent.removeFirst() }
+    }
+
     var snapshots: [PlaybackSnapshot] {
         guard let active else { return recent }
-        let item = active.output.snapshot()
-        if item.state == "drained" || item.state == "failed" {
-            self.active = nil
-            recent.append(item)
-            if recent.count > SessionStore.recentSessionLimit { recent.removeFirst() }
-            return recent
-        }
-        return recent + [item]
+        return recent + [active.output.snapshot()]
     }
 }

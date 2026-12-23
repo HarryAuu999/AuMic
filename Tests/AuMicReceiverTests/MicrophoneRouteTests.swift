@@ -104,7 +104,10 @@ private final class RouteFixture {
     fixture.prepare()
     let run = try fixture.queue.sync { try fixture.server.beginBLE(lowLatencyRequested: true) }
     #expect(!fixture.change(.gold))
-    fixture.queue.sync { run.recording.fail("cancelled") }
+    fixture.queue.sync {
+        run.recording.fail("cancelled")
+        fixture.server.failedBLE(id: run.id)
+    }
     #expect(fixture.change(.gold))
     try fixture.queue.sync {
         let next = try fixture.server.beginBLE(lowLatencyRequested: true)

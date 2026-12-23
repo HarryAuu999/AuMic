@@ -287,12 +287,19 @@ public final class SessionStore {
             throw error
         }
     }
+    /// A Watch polling a previously accepted stop must not service another session's archive.
+    public func stopReceipt(id: String, request: StopRequest) throws -> Acknowledgement? {
+        guard let s = sessions[id], s.transport == .wifi, let prior = s.stop else { return nil }
+        guard prior.finalSequence == request.finalSequence, prior.totalFrames == request.totalFrames else {
+            throw ProtocolFailure(409, "停止参数冲突")
+        }
+        if s.snapshot.state == "failed" { throw ProtocolFailure(500, s.snapshot.error ?? "录音归档失败") }
+        return ack(s)
+    }
     public func stop(id: String, request: StopRequest, allowPendingArchive: Bool = false) throws -> Acknowledgement {
         checkArchive()
         guard let s = sessions[id], s.transport == .wifi else { throw ProtocolFailure(404, "Wi-Fi 会话不存在") }
-        if let prior = s.stop {
-            guard prior.finalSequence == request.finalSequence, prior.totalFrames == request.totalFrames else { throw ProtocolFailure(409, "停止参数冲突") }
-        } else {
+        if try stopReceipt(id: id, request: request) == nil {
             guard s.snapshot.state == "receiving", !s.finalizingArchive, request.finalSequence == s.receipts.count - 1,
                   request.totalFrames == s.snapshot.frames else {
                 throw ProtocolFailure(409, "停止未确认：缺片或总帧数不符")

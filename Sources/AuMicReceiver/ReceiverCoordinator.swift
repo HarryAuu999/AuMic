@@ -146,6 +146,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
     // All mutable session state belongs to the receiver queue.
     private let queue: DispatchQueue
     private var http: HTTPServer?
+    private var stopped = false
     private var timer: DispatchSourceTimer?
     private var inputChangeListener: AudioObjectPropertyListenerBlock?
     private var outputDeviceObserver: OutputDeviceObserver?
@@ -243,8 +244,8 @@ final class ReceiverCoordinator: @unchecked Sendable {
         }
         outputs?.onDrain = { [weak self] id in
             self?.queue.async { [weak self] in
-                guard let self, self.timer != nil, self.live?.activeSessionID == id else { return }
-                self.publish(nil)
+                guard let self, !self.stopped, self.live?.activeSessionID == id else { return }
+                self.advanceSession()
             }
         }
     }
@@ -255,7 +256,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
     func setSaveDiagnostics(_ enabled: Bool) {
         queue.async { [self] in
             saveDiagnostics = enabled
-            publish(nil)
+            publish(nil, sessions: store.snapshots, playback: live?.snapshots ?? [])
         }
     }
     private func isBusy(playback: [PlaybackSnapshot]) -> Bool {
@@ -321,7 +322,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 self.live?.setPlaybackAllowed(true, id: id)
             }
             self.interruptedStart = nil
-            self.publish(nil)
+            self.advanceSession()
         }
     }
     private func stopDictation(id: String, playbackFailed: Bool) {
@@ -361,7 +362,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
                     self.feedback = "声音未完整播放，本段听写已停止"
                 }
                 self.link.didStop(id: id, error: issue, confirmed: issue == nil)
-                self.publish(nil)
+                self.advanceSession()
             }
         }
     }
@@ -421,7 +422,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
     func configureDictation(_ settings: ReceiverDictationSettings) {
         queue.async { [self] in
             pendingSettings = settings
-            publish(nil)
+            advanceSession()
         }
     }
     private func applySettingsIfIdle(playback: [PlaybackSnapshot]) {
@@ -453,7 +454,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 feedback = ""
                 traceDictation("manual_input_mode_ready", id: timingID, operationStarted: requested)
             } catch { feedback = error.localizedDescription }
-            publish(nil)
+            advanceSession()
         }
     }
     private func prepareInput(id: String) throws {
@@ -486,15 +487,14 @@ final class ReceiverCoordinator: @unchecked Sendable {
         queue.async { [self] in
             var warning: String?
             defer { completion?(warning) }
-            // A snapshot may itself discover a stalled graph. Process its terminal
-            // state before deciding whether it is safe to restore the microphone.
-            publish(nil)
+            // Settle any pending device completion before checking the exit gate.
+            advanceSession()
             guard !busy, link.state != .requested, link.state != .draining else {
-                feedback = "请先停止录音并等待尾音"; publish(nil); return
+                feedback = "请先停止录音并等待尾音"; advanceSession(); return
             }
             do { warning = try leaveInputMode(consent: consent) }
             catch { feedback = "无法切换麦克风，请在系统设置中选取可用输入，或再次关闭手表收音。" }
-            publish(nil)
+            advanceSession()
         }
     }
 
@@ -517,7 +517,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
 
     private func finishQuit(consent: String?, until deadline: ContinuousClock.Instant,
                             completion: @escaping @Sendable (QuitResult) -> Void) {
-        publish(nil)
+        advanceSession()
         if busy || link.state == .requested || link.state == .draining {
             guard ContinuousClock.now < deadline else {
                 quitting = false
@@ -535,25 +535,34 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 completion(.risk(id))
                 return
             }
+            advanceSession()
             completion(.ready)
         } catch {
             quitting = false
             feedback = "恢复原麦克风失败：\(error.localizedDescription)"
-            publish(nil)
+            advanceSession()
             completion(.failed(feedback))
         }
     }
+    // The session clock has no dependency on a window, HTTP listener or BLE radio.
+    func startSessionClock() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard timer == nil else { return }
+        stopped = false
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.store.expire { self.bluetooth.timedOut(id: $0) }
+            self.advanceSession()
+        }
+        self.timer = timer; timer.resume()
+    }
+
     func start() {
         queue.async { [self] in
             guard timer == nil else { return }
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
-            timer.setEventHandler { [weak self] in
-                guard let self else { return }
-                self.store.expire { self.bluetooth.timedOut(id: $0) }
-                self.publish(nil)
-            }
-            self.timer = timer; timer.resume()
+            startSessionClock()
             if managed {
                 observeInputChanges()
                 do { try mode.recoverLateSelection() }
@@ -561,6 +570,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 observeOutput()
                 bluetooth.start(server: self, queue: queue, token: token)
             }
+            advanceSession()
             let http = HTTPServer(queue: queue, receiver: self)
             self.http = http
             http.start(host: host, port: port)
@@ -584,7 +594,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
                           completion: @escaping @Sendable (Bool) -> Void) {
         queue.async { [self] in
             var committed = false
-            defer { publish(nil); completion(committed) }
+            defer { advanceSession(); completion(committed) }
             guard !quitting, managed, let live, !busy, live.activeSessionID == nil,
                   !needsInputRecovery, link.state != .uncertain else {
                 feedback = "请等本段收音和听写结束，或先恢复原麦克风"
@@ -625,13 +635,18 @@ final class ReceiverCoordinator: @unchecked Sendable {
         }
     }
 
+    func inputChanged() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        do { try mode.recoverLateSelection() }
+        catch { feedback = error.localizedDescription }
+        advanceSession()
+    }
+
     private func observeInputChanges() {
         var property = InputDevices.address(kAudioHardwarePropertyDefaultInputDevice)
         let callback: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self, self.timer != nil else { return }
-            do { try self.mode.recoverLateSelection() }
-            catch { self.feedback = error.localizedDescription }
-            self.publish(nil)
+            self.inputChanged()
         }
         if AudioObjectAddPropertyListenerBlock(InputDevices.system, &property, queue, callback) == noErr {
             inputChangeListener = callback
@@ -643,13 +658,13 @@ final class ReceiverCoordinator: @unchecked Sendable {
             live?.cancel(id: id)
             store.fail(id: id, reason: "虚拟音频输出已离线")
         }
-        publish(nil)
+        advanceSession()
     }
     func interruptForSleep() {
         queue.async { [self] in
             guard store.isReceiving else { return }
             store.interruptActive(reason: "Mac 即将睡眠，录音未完成")
-            publish("Mac 即将睡眠，正在收尾")
+            advanceSession("Mac 即将睡眠，正在收尾")
         }
     }
     func stop() {
@@ -666,7 +681,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
             }
             timer?.cancel(); timer = nil
             http?.stop(); http = nil; listening = false
-            store.expire(all: true); publish("服务已停止")
+            store.expire(all: true); advanceSession("服务已停止")
         }
     }
     // The upper label owns mode feedback; the lower label retains receiver events only.
@@ -674,31 +689,36 @@ final class ReceiverCoordinator: @unchecked Sendable {
         if managed || link.state == .disabled { return message ?? "" }
         return [message, link.detail].compactMap { $0 }.joined(separator: " · ")
     }
-    @discardableResult private func publish(_ message: String?) -> [PlaybackSnapshot] {
+    // Called only for mutations, device events, playback progress and clock ticks.
+    private func advanceSession(_ message: String? = nil, pollBluetooth: Bool = true) {
+        dispatchPrecondition(condition: .onQueue(queue))
         store.checkArchive()
+        let activeID = live?.activeSessionID
+        live?.advance()
         let playback = live?.snapshots ?? []
-        for item in playback where item.state == "failed" { store.fail(id: item.sessionID, reason: item.error ?? "实时输出失败"); failDictation(id: item.sessionID) }
-        if saveDiagnostics { playbackStatus.submit(playback) }
-        let sessions = store.snapshots
-        for item in sessions where item.state == "failed" { failDictation(id: item.sessionID) }
-        for item in playback where item.state == "drained" || item.state == "failed" {
-            stopDictation(id: item.sessionID, playbackFailed: item.state == "failed")
+        if let activeID, let failed = playback.last, failed.sessionID == activeID, failed.state == "failed" {
+            store.fail(id: activeID, reason: failed.error ?? "实时输出失败")
+            failDictation(id: activeID)
         }
-        bluetooth.poll(sessions: sessions, playback: playback, link: link)
+        let sessions = store.snapshots
+        if let id = inputSessionID, sessions.contains(where: { $0.sessionID == id && $0.state == "failed" }) {
+            failDictation(id: id)
+        }
+        if let id = link.sessionID, link.state == .draining,
+           let item = playback.first(where: { $0.sessionID == id }), item.state == "drained" || item.state == "failed" {
+            stopDictation(id: id, playbackFailed: item.state == "failed")
+        }
+        if pollBluetooth { bluetooth.poll(sessions: sessions, playback: playback, link: link) }
         applySettingsIfIdle(playback: playback)
         updateReceiveActivity(active: timer != nil && isBusy(playback: playback))
         if !dictationFailures.isEmpty {
             let retained = Set(sessions.map(\.sessionID))
             dictationFailures = dictationFailures.filter { retained.contains($0.key) }
         }
-        let control = ["state": link.state.rawValue, "sessionID": link.sessionID ?? "", "detail": link.detail]
-        if saveDiagnostics { dictationStatus.submit(control) }
-        let playbackByID = Dictionary(uniqueKeysWithValues: playback.map { ($0.sessionID, $0) })
-        let bluetoothByID = bluetooth.metricsBySession
-        let recordings = sessions.map { session in
-            ReceiverRecording(session: session, playback: playbackByID[session.sessionID], bluetooth: bluetoothByID[session.sessionID])
+        if saveDiagnostics {
+            playbackStatus.submit(playback)
+            dictationStatus.submit(["state": link.state.rawValue, "sessionID": link.sessionID ?? "", "detail": link.detail])
         }
-        var snapshot = ReceiverSnapshot(message: Self.receiverEvent(message, managed: managed, link: link), recordings: recordings)
         if managed {
             let current = try? mode.currentInput()
             if let current, current != mode.target, mode.pending,
@@ -716,11 +736,24 @@ final class ReceiverCoordinator: @unchecked Sendable {
                 } catch { feedback = error.localizedDescription }
             }
             let uid = current ?? "未知"
-            let state = !prepared && link.state != .uncertain ? "手表收音模式已关闭"
-                : automatic ? link.detail : "手表收音模式已开启"
             if inputLabel?.uid != uid {
                 inputLabel = (uid, InputDevices.displayName(uid))
             }
+        }
+        publish(message, sessions: sessions, playback: playback)
+    }
+
+    // Queries can refresh the view without advancing a recording or changing a route.
+    private func publish(_ message: String?, sessions: [SessionSnapshot], playback: [PlaybackSnapshot]) {
+        let playbackByID = Dictionary(uniqueKeysWithValues: playback.map { ($0.sessionID, $0) })
+        let bluetoothByID = bluetooth.metricsBySession
+        let recordings = sessions.map { session in
+            ReceiverRecording(session: session, playback: playbackByID[session.sessionID], bluetooth: bluetoothByID[session.sessionID])
+        }
+        var snapshot = ReceiverSnapshot(message: Self.receiverEvent(message, managed: managed, link: link), recordings: recordings)
+        if managed {
+            let state = !prepared && link.state != .uncertain ? "手表收音模式已关闭"
+                : automatic ? link.detail : "手表收音模式已开启"
             snapshot.inputName = inputLabel?.name ?? "暂时无法识别麦克风"
             snapshot.route = [feedback, listening ? "Wi-Fi 在线" : "Wi-Fi 离线", bluetooth.message, "输入 " + snapshot.inputName, state]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
@@ -728,7 +761,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
             snapshot.pending = mode.pending
             snapshot.needsRecovery = needsInputRecovery
             snapshot.online = timer != nil
-            snapshot.inputUID = uid
+            snapshot.inputUID = inputLabel?.uid ?? "未知"
             if let live { snapshot.microphone = MicrophoneRoute(input: mode.target, output: live.deviceUID) }
             snapshot.linkState = link.state
             snapshot.feedback = feedback
@@ -737,8 +770,12 @@ final class ReceiverCoordinator: @unchecked Sendable {
             snapshot.target = settings.target
         }
         update(snapshot)
-        return playback
     }
+
+    private func publish(_ message: String) {
+        publish(message, sessions: store.snapshots, playback: live?.snapshots ?? [])
+    }
+
     func httpState(online: Bool?, message: String?) {
         if let online { listening = online }
         if let message { publish(message) }
@@ -766,24 +803,30 @@ final class ReceiverCoordinator: @unchecked Sendable {
         }
         if parts == ["v1", "sessions", "abort"], r.body.isEmpty, let key = r.headers["idempotency-key"] {
             try store.abort(creationKey: key)
-            publish(nil)
+            advanceSession()
             return Data("{}".utf8)
         }
         guard parts.count >= 4, parts[0] == "v1", parts[1] == "sessions", UUID(uuidString: parts[2]) != nil else { throw ProtocolFailure(404, "路径不存在") }
         if parts.count == 5, parts[3] == "chunks", let sequence = Int(parts[4]),
            let start = Int(r.headers["x-start-frame"] ?? ""), let frames = Int(r.headers["x-frame-count"] ?? "") {
             let result = try store.append(id: parts[2], sequence: sequence, start: start, frames: frames, body: r.body, queueFrames: Int(r.headers["x-queue-frames"] ?? "0") ?? -1)
-            publish("正在接收音频")
+            advanceSession("正在接收音频")
             return try encoder.encode(result)
         }
         if parts.count == 4, parts[3] == "stop", let stop = try? decoder.decode(StopRequest.self, from: r.body) {
             let id = parts[2]
             let waitsForPlayback = r.headers["x-wait-for-playback"] == "1"
-            let result = try store.stop(id: id, request: stop, allowPendingArchive: waitsForPlayback)
-            link.uploaded(id: id)
-            let playback = publish("接收完成")
-            if waitsForPlayback, live != nil {
-                let output = playback.first { $0.sessionID == id }
+            let result: Acknowledgement
+            if let receipt = try store.stopReceipt(id: id, request: stop), waitsForPlayback || receipt.complete {
+                result = receipt
+            } else {
+                // Older clients require a synchronous archive acknowledgement.
+                result = try store.stop(id: id, request: stop, allowPendingArchive: waitsForPlayback)
+                link.uploaded(id: id)
+                advanceSession("接收完成")
+            }
+            if waitsForPlayback, let live {
+                let output = live.snapshots.first { $0.sessionID == id }
                 if output?.state == "failed", let error = output?.error {
                     throw ProtocolFailure(503, error)
                 }
@@ -837,7 +880,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
     }
     private func applyWatchChoice(_ choice: ReceiverDictationSettings) -> Bool {
         pendingSettings = choice
-        publish(nil)
+        advanceSession()
         guard settings == choice else { return false }
         if Bundle.main.bundleIdentifier == "com.harry.aumic.mac" {
             UserDefaults.standard.set(choice.target.rawValue, forKey: ReceiverDictationSettings.targetKey)
@@ -885,9 +928,18 @@ final class ReceiverCoordinator: @unchecked Sendable {
 
     func forgetReturn(_ peer: UUID) { returnChannel?.invalidate(peer) }
 
-    func uploadedBLE(id: String) { link.uploaded(id: id) }
+    func uploadedBLE(id: String) {
+        guard live?.activeSessionID == id || inputSessionID == id else { return }
+        link.uploaded(id: id)
+        advanceSession()
+    }
 
-    func failedBLE(id: String) { failDictation(id: id) }
+    func failedBLE(id: String) {
+        guard live?.activeSessionID == id || inputSessionID == id else { return }
+        failDictation(id: id)
+        // BLE may itself be reporting a poll failure. Do not poll it recursively.
+        advanceSession(pollBluetooth: false)
+    }
 
     // Both transports retry through this gate. Replaying an existing HTTP key
     // must not re-arm dictation or switch the input a second time.
@@ -913,7 +965,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
             guard !busy else { throw ProtocolFailure(409, "请等待上一段结束") }
             guard endpoint.trusted() else {
                 feedback = "请在 AuMic 设置中授权发送听写快捷键"
-                publish(nil)
+                advanceSession()
                 throw ProtocolFailure(403, feedback)
             }
             guard live != nil else { throw ProtocolFailure(503, "请检查虚拟音频输出") }
@@ -947,7 +999,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
                     inputSessionID = nil
                     feedback = "恢复原麦克风失败：\(error.localizedDescription)"
                 }
-                publish(nil)
+                advanceSession()
             }
             throw error
         }
@@ -962,13 +1014,13 @@ final class ReceiverCoordinator: @unchecked Sendable {
         if automatic {
             feedback = ""
         }
-        publish("会话已创建，等待音频")
+        advanceSession("会话已创建，等待音频")
         if let failed = store.snapshot(createdWith: key), failed.state == "failed" {
             throw ProtocolFailure(503, failed.error ?? "音频输出未就绪")
         }
         if automatic && !bluetooth {
             do { try startDictation(id: result.sessionID) }
-            catch { store.fail(id: result.sessionID, reason: error.localizedDescription); publish(nil); throw error }
+            catch { store.fail(id: result.sessionID, reason: error.localizedDescription); advanceSession(); throw error }
         }
         return result
     }

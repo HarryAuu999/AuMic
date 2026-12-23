@@ -98,6 +98,9 @@ private final class PlaybackStub: PlaybackDevice {
         #expect(throws: ProtocolFailure.self) { try outputs.create(id: "other") }
         device.completions.removeFirst()()
         #expect(outputs.snapshots.last?.state == "drained")
+        #expect(device.stops == 0)
+        #expect(outputs.activeSessionID == id)
+        outputs.advance()
         #expect(device.stops == 1)
     }
     #expect(deviceCreations == SessionStore.recentSessionLimit + 1)
@@ -118,6 +121,7 @@ private final class PlaybackStub: PlaybackDevice {
     try old.finish()
     let delayed = devices[0].completions.removeFirst()
     old.cancel()
+    outputs.advance()
     let next = try outputs.create(id: "next")
     try next.append(chunk)
     try next.finish()
@@ -126,6 +130,8 @@ private final class PlaybackStub: PlaybackDevice {
     #expect(outputs.snapshots.last?.playedFrames == 0)
     #expect(devices.count == 2)
     devices[1].valid = false
+    #expect(outputs.snapshots.last?.state == "draining")
+    outputs.advance()
     #expect(outputs.snapshots.last?.state == "failed")
     _ = try outputs.create(id: "after-device-change")
     #expect(devices.count == 3)
@@ -144,13 +150,16 @@ private final class PlaybackStub: PlaybackDevice {
         try output.append(PCMChunk(sequence: offset / 4_000, startFrame: offset, data: bytes))
         if offset >= 16_000, !device.completions.isEmpty {
             device.completions.removeFirst()()
+            let scheduled = device.samples.count
             _ = outputs.snapshots
+            #expect(device.samples.count == scheduled)
+            outputs.advance()
         }
     }
     try output.finish()
     while !device.completions.isEmpty {
         device.completions.removeFirst()()
-        _ = outputs.snapshots
+        outputs.advance()
     }
     #expect(outputs.snapshots.last?.state == "drained")
     #expect(device.samples == samples.map { Float($0) / 32768 })

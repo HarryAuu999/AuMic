@@ -132,6 +132,9 @@ private func directory() throws -> URL {
     archive.resume()
     suspended = false
     archive.sync {}
+    // The writer is done, but a read-only receipt must not commit the archive.
+    #expect(try store.stopReceipt(id: id, request: stop)?.complete == false)
+    #expect(store.isReceiving)
     #expect(try store.stop(id: id, request: stop, allowPendingArchive: true).complete)
     let file = try #require(store.snapshots.first?.file)
     #expect(try Data(contentsOf: URL(fileURLWithPath: file)) == WAVConsumer.header(bytes: 4) + pcm)
