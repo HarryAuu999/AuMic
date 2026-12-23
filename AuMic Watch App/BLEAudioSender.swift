@@ -27,8 +27,10 @@ import Foundation
     private var receipt: CBCharacteristic?
     private var keyResponse: Data?
     private var keyWrite: Bool?
-    private var keyInFlight = false
-    private var keyUnavailable = false
+    private var link = BLELinkLifetime()
+    private var subscriptionOwner: UUID?
+    private var recording = BLERecordingState()
+    private var keyInFlight: Bool { link.operation != nil }
 
     private var modeCharacteristic: CBCharacteristic?
     private var modeReply: Data?
@@ -50,57 +52,53 @@ import Foundation
     }
 
     func pressReturn(key: Data, action: ReturnChannel.Action, until deadline: ContinuousClock.Instant) async throws -> Bool {
-        guard !Task.isCancelled, ContinuousClock.now < deadline, hasSubscribedLink, !keyInFlight, !keyUnavailable,
-              let channel = ReturnChannel(key), let peripheral else { return false }
-        keyInFlight = true
-        defer { keyInFlight = false }
-        do {
-            guard let control, let receipt, peripheral.maximumWriteValueLength(for: .withResponse) >= 32 else { return false }
-            keyResponse = nil
-            peripheral.readValue(for: control)
-            try await wait(until: deadline, description: "回车未确认") { keyResponse != nil }
-            guard hasSubscribedLink, self.peripheral === peripheral, let challenge = keyResponse, let command = channel.command(for: challenge, action: action) else { return false }
-            keyWrite = nil
-            peripheral.writeValue(command, for: control, type: .withResponse)
-            try await wait(until: deadline, description: "回车未确认") { keyWrite != nil }
-            guard keyWrite == true else { return false }
-            keyResponse = nil
-            peripheral.readValue(for: receipt)
-            try await wait(until: deadline, description: "回车未确认") { keyResponse != nil }
-            return channel.confirm(keyResponse ?? Data(), for: challenge, action: action)
-        } catch {
-            // Late callbacks cannot be attributed to a new key on this connection.
-            keyUnavailable = true
-            throw error
-        }
+        guard let channel = ReturnChannel(key) else { return false }
+        return try await controlRequest(until: deadline, message: "回车未确认", make: {
+            channel.command(for: $0, action: action)
+        }, decode: { challenge, _, response in
+            channel.confirm(response, for: challenge, action: action)
+        }) ?? false
     }
+
     func profile(key: Data, token: String, until deadline: ContinuousClock.Instant) async throws -> WatchPage? {
-        guard !Task.isCancelled, ContinuousClock.now < deadline, hasSubscribedLink, !keyInFlight, !keyUnavailable,
-              let channel = ReturnChannel(key), let peripheral else { return nil }
-        keyInFlight = true
-        defer { keyInFlight = false }
+        guard let channel = ReturnChannel(key) else { return nil }
+        return try await controlRequest(until: deadline, message: "配置未确认", make: {
+            channel.profileCommand(token, challenge: $0)
+        }, decode: { _, command, response in
+            try channel.openPage(response, binding: command)
+        })
+    }
+
+    // All control requests use one challenge, at most one write and one receipt.
+    // Only preparation of a new idle connection may follow an ambiguous result.
+    private func controlRequest<Result>(until deadline: ContinuousClock.Instant, message: String,
+                                        make: (Data) -> Data?,
+                                        decode: (Data, Data, Data) throws -> Result?) async throws -> Result? {
+        guard !Task.isCancelled, ContinuousClock.now < deadline, hasSubscribedLink,
+              connectionStage == "subscribed", let peripheral, let control, let receipt,
+              peripheral.maximumWriteValueLength(for: .withResponse) >= 32,
+              let operation = link.reserve() else { return nil }
+        defer { link.finish(operation) }
         do {
-            guard let control, let receipt, peripheral.maximumWriteValueLength(for: .withResponse) >= 32 else { return nil }
             keyResponse = nil
             peripheral.readValue(for: control)
-            try await wait(until: deadline, description: "配置未确认") { keyResponse != nil }
-            guard hasSubscribedLink, self.peripheral === peripheral, let challenge = keyResponse, let command = channel.profileCommand(token, challenge: challenge) else { return nil }
+            try await wait(until: deadline, description: message) { keyResponse != nil }
+            guard hasSubscribedLink, self.peripheral === peripheral, let challenge = keyResponse,
+                  let command = make(challenge), link.authorizeWrite(operation) else { return nil }
             keyWrite = nil
             peripheral.writeValue(command, for: control, type: .withResponse)
-            try await wait(until: deadline, description: "配置未确认") { keyWrite != nil }
-            guard keyWrite == true else { return nil }
+            try await wait(until: deadline, description: message) { keyWrite != nil }
+            guard link.operation == operation, keyWrite == true else { return nil }
             keyResponse = nil
             peripheral.readValue(for: receipt)
-            try await wait(until: deadline, description: "配置未确认") { keyResponse != nil }
-            return try channel.openPage(keyResponse ?? Data(), binding: command)
+            try await wait(until: deadline, description: message) { keyResponse != nil }
+            return try decode(challenge, command, keyResponse ?? Data())
         } catch {
-            // Late callbacks cannot be attributed to a new key on this connection.
-            keyUnavailable = true
+            if link.abandon(operation) { detachRadio() }
             throw error
         }
     }
     private var failure: (any Error)?
-    private var ready = false
     private var connectionStage = "scan"
     private var connectionRoute = "scan"
     private var connectionStartedAt = ContinuousClock.now
@@ -110,19 +108,7 @@ import Foundation
     private static var retryCachedReceiverAfter: ContinuousClock.Instant?
     private let useCachedReceiver = CommandLine.arguments.contains("--ble-cached-connect") &&
         !CommandLine.arguments.contains("--d-scan-only")
-    private var complete = false
-    private var receiverSessionID: String?
-    private var awaitingAbortResponse = false
-    private var pending = Data()
-    private var encoder = BLEADPCM.Encoder()
-    private var encodedBytes = 0
-    private var sentFrames = 0
-    private var capturedFrames = 0
-    private var progress = BLEProgress()
-    private var startupReadiness: BLEStartupReadiness?
-    private var acknowledgedFrames: Int { progress.acknowledgedFrames }
-    private var progressReads = 0
-    private var lastBlockedProgressReadFrame: Int?
+    private var acknowledgedFrames: Int { recording.progress.acknowledgedFrames }
     #if DEBUG
     private var observingExistingLinks = false
 
@@ -153,38 +139,32 @@ import Foundation
         return (samples, 0)
     }
 
-    private var writeReadyCallbacks = 0
-    private var writeBlockedSince: ContinuousClock.Instant?
     #endif
-    private var pendingStop = false
-    private var stoppedAt: ContinuousClock.Instant?
-    private var finishSentAt: ContinuousClock.Instant?
-    private var peakQueueFrames = 0
     private let service = CBUUID(string: BLEAudioWire.service(token: LocalConfig.token))
     private var cacheKey: String { "AuMicReceiverPeripheral.\(service.uuidString)" }
-    private var queuedFrames: Int { capturedFrames - acknowledgedFrames }
+    private var queuedFrames: Int { recording.capturedFrames - acknowledgedFrames }
     var snapshot: Snapshot {
         Snapshot(receivedFrames: acknowledgedFrames, queuedFrames: queuedFrames,
                  readyForSpeech: BLEProgress.readyForSpeech(acknowledgedFrames: acknowledgedFrames, queuedFrames: queuedFrames),
-                 highWaterFrames: peakQueueFrames,
-                 stopToAckMS: stopToAckMS, receiverSessionID: receiverSessionID, diagnostics: diagnostics)
+                 highWaterFrames: recording.peakQueueFrames,
+                 stopToAckMS: recording.stopToAckMS, receiverSessionID: recording.receiverSessionID, diagnostics: diagnostics)
     }
     var diagnostics: [String: String] {
         var details = connectionTimings
         #if DEBUG
         details["canSendWithoutResponse"] = peripheral.map { String($0.canSendWriteWithoutResponse) }
-        details["writeReadyCallbacks"] = String(writeReadyCallbacks)
-        if let writeBlockedSince {
-            details["pendingWriteBlockedMs"] = String(BLEAudioWire.milliseconds(writeBlockedSince.duration(to: .now)))
+        details["writeReadyCallbacks"] = String(recording.writeReadyCallbacks)
+        if let blockedSince = recording.writeBlockedSince {
+            details["pendingWriteBlockedMs"] = String(BLEAudioWire.milliseconds(blockedSince.duration(to: .now)))
         }
         #endif
         details.merge([
-            "capturedFrames": String(capturedFrames),
-            "submittedFrames": String(sentFrames),
+            "capturedFrames": String(recording.capturedFrames),
+            "submittedFrames": String(recording.sentFrames),
             "acknowledgedFrames": String(acknowledgedFrames),
-            "progressReads": String(progressReads),
-            "peakQueueFrames": String(peakQueueFrames),
-            "encodedBytes": String(encodedBytes),
+            "progressReads": String(recording.progressReads),
+            "peakQueueFrames": String(recording.peakQueueFrames),
+            "encodedBytes": String(recording.encodedBytes),
             "connectionStage": connectionStage,
             "connectionRoute": connectionRoute
         ], uniquingKeysWith: { _, current in current })
@@ -195,13 +175,12 @@ import Foundation
         connectionTimings[name] = String(BLEAudioWire.milliseconds(connectionStartedAt.duration(to: .now)))
         #endif
     }
-    private(set) var stopToAckMS = 0
     private var millisecondsSinceStop: Int {
-        stoppedAt.map { BLEAudioWire.milliseconds($0.duration(to: .now)) } ?? 0
+        recording.stoppedAt.map { BLEAudioWire.milliseconds($0.duration(to: .now)) } ?? 0
     }
 
     var hasSubscribedLink: Bool {
-        failure == nil && peripheral?.state == .connected && status?.isNotifying == true && stream != nil
+        link.subscribed && failure == nil && peripheral?.state == .connected && status?.isNotifying == true && stream != nil
     }
 
     /// Prepare the radio link only. The recording request belongs to an explicit start.
@@ -213,7 +192,7 @@ import Foundation
         try Task.checkCancellation()
         // A tap may take ownership before the idle poll hands off its result.
         let replacingSlowStandby = slowStandby
-        if replacingSlowStandby { cancel() }
+        if replacingSlowStandby || keyInFlight { cancel() }
         let wasPrepared = hasSubscribedLink
         #if DEBUG
         var attempts = 0
@@ -253,7 +232,7 @@ import Foundation
         markConnection("beginSentMs")
         // Never retry a begin whose acknowledgement could have been lost.
         peripheral.writeValue(BLEAudioWire.begin(token: LocalConfig.token), for: stream, type: .withResponse)
-        try await wait(until: deadline, description: "Mac 未确认蓝牙录音请求") { ready }
+        try await wait(until: deadline, description: "Mac 未确认蓝牙录音请求") { recording.ready }
         try await waitForAudioLink(until: min(deadline, .now.advanced(by: BLEStartupReadiness.timeout)))
     }
 
@@ -262,12 +241,12 @@ import Foundation
             throw ProtocolFailure(409, "Mac 接收端无法检查蓝牙收音连接")
         }
         connectionStage = "checkingLatency"
-        startupReadiness = BLEStartupReadiness()
-        defer { startupReadiness = nil }
+        recording.startupReadiness = BLEStartupReadiness()
+        defer { recording.startupReadiness = nil }
         try await wait(until: deadline, description: "蓝牙连接速度还不够，暂未开始收音，请重试") {
             let now = ContinuousClock.now
-            if startupReadiness?.isReady(at: now) == true, peripheral.canSendWriteWithoutResponse { return true }
-            if startupReadiness?.beginProbe(at: now) == true { peripheral.readValue(for: status) }
+            if recording.startupReadiness?.isReady(at: now) == true, peripheral.canSendWriteWithoutResponse { return true }
+            if recording.startupReadiness?.beginProbe(at: now) == true { peripheral.readValue(for: status) }
             return false
         }
         markConnection("audioLinkReadyMs")
@@ -278,6 +257,7 @@ import Foundation
         try Task.checkCancellation()
         if hasSubscribedLink { return }
         cancel()
+        let owner = link.generation
         failure = nil
         connectionStage = "scan"
         connectionRoute = "scan"
@@ -290,6 +270,7 @@ import Foundation
                 return connectionStage == "subscribed" && hasSubscribedLink
             }
         } catch {
+            guard owner == link.generation else { throw CancellationError() }
             cancel()
             if (error as? ProtocolFailure)?.status == 504 {
                 throw ProtocolFailure(504, connectionStage == "scan" ? "找不到 Mac 的蓝牙接收端" : "Mac 蓝牙连接准备超时")
@@ -300,77 +281,67 @@ import Foundation
 
     @discardableResult func enqueue(_ data: Data, stoppedAt: ContinuousClock.Instant?) throws -> Snapshot {
         try Task.checkCancellation()
+        guard recording.acceptsStatus, recording.finishSentAt == nil else { throw CancellationError() }
         guard data.count.isMultiple(of: 2) else { throw ProtocolFailure(400, "蓝牙 PCM 数据无效") }
         try check()
         if let stoppedAt { markStopped(at: stoppedAt) }
         let newFrames = data.count / 2
-        guard capturedFrames + newFrames <= BLEAudioWire.maxFrames else { throw ProtocolFailure(413, "录音达到 WAV 文件大小上限") }
+        guard recording.capturedFrames + newFrames <= BLEAudioWire.maxFrames else { throw ProtocolFailure(413, "录音达到 WAV 文件大小上限") }
         guard newFrames <= CaptureLimits.queuedFrames - queuedFrames else {
             throw ProtocolFailure(503, "蓝牙积压超过 \(CaptureLimits.queuedAudioSeconds) 秒")
         }
-        if queuedFrames == 0 && newFrames > 0 { progress.beginWaiting(at: .now) }
-        capturedFrames += newFrames
-        peakQueueFrames = max(peakQueueFrames, queuedFrames)
-        pending.append(data)
+        if queuedFrames == 0 && newFrames > 0 { recording.progress.beginWaiting(at: .now) }
+        recording.capturedFrames += newFrames
+        recording.peakQueueFrames = max(recording.peakQueueFrames, queuedFrames)
+        recording.pending.append(data)
         pump()
         return snapshot
     }
 
     private func markStopped(at time: ContinuousClock.Instant) {
-        guard stoppedAt == nil else { return }
-        stoppedAt = time
-        pendingStop = true
+        guard recording.stoppedAt == nil else { return }
+        recording.stoppedAt = time
+        recording.pendingStop = true
         pump()
     }
 
     func finish() async throws -> Snapshot {
-        guard let stoppedAt else { throw ProtocolFailure(409, "蓝牙停录尚未开始") }
-        let deadline = stoppedAt.advanced(by: .seconds(CaptureLimits.finishingSeconds))
+        guard let stopTime = recording.stoppedAt else { throw ProtocolFailure(409, "蓝牙停录尚未开始") }
+        let deadline = stopTime.advanced(by: .seconds(CaptureLimits.finishingSeconds))
         try await wait(until: deadline, description: "Mac 未收齐蓝牙音频") {
             pump()
-            return !pendingStop && pending.isEmpty && peripheral?.canSendWriteWithoutResponse == true
+            return !recording.pendingStop && recording.pending.isEmpty && peripheral?.canSendWriteWithoutResponse == true
         }
         guard let peripheral, let stream else { throw ProtocolFailure(503, "蓝牙连接已断开") }
-        let metrics = BLEAudioWire.packet(.finish, peakQueueFrames, payload: BLEAudioWire.packet(.finish, millisecondsSinceStop))
-        finishSentAt = .now
+        let metrics = BLEAudioWire.packet(.finish, recording.peakQueueFrames, payload: BLEAudioWire.packet(.finish, millisecondsSinceStop))
+        recording.finishSentAt = .now
         markConnection("finishSentMs")
-        peripheral.writeValue(BLEAudioWire.packet(.finish, capturedFrames, payload: metrics), for: stream, type: .withoutResponse)
-        try await wait(until: deadline, description: "Mac 未确认蓝牙尾音") { complete }
+        peripheral.writeValue(BLEAudioWire.packet(.finish, recording.capturedFrames, payload: metrics), for: stream, type: .withoutResponse)
+        try await wait(until: deadline, description: "Mac 未确认蓝牙尾音") { recording.complete }
         return snapshot
     }
 
     func returnToStandby() -> Bool {
         // A terminal notification follows all progress notifications on this link.
         // Use a fresh link if a read response could still arrive for the old recording.
-        guard ready, complete, hasSubscribedLink, pending.isEmpty, progressReads == 0 else { return false }
-        ready = false
-        complete = false
-        receiverSessionID = nil
-        encoder = BLEADPCM.Encoder()
-        encodedBytes = 0
-        sentFrames = 0
-        capturedFrames = 0
-        progress = BLEProgress()
-        pendingStop = false
-        stoppedAt = nil
-        finishSentAt = nil
-        lastBlockedProgressReadFrame = nil
-        peakQueueFrames = 0
-        stopToAckMS = 0
-
+        guard hasSubscribedLink, recording.recycle() else { return false }
         standbyHealth.didSubscribe(at: .now)
         connectionStage = "subscribed"
         connectionRoute = "reused"
         connectionStartedAt = .now
         connectionTimings.removeAll()
-        #if DEBUG
-        writeReadyCallbacks = 0
-        writeBlockedSince = nil
-        #endif
         return true
     }
 
     func cancel() {
+        link.invalidate()
+        detachRadio()
+    }
+
+    private func detachRadio() {
+        subscriptionOwner = nil
+        keyResponse = nil
+        keyWrite = nil
         central?.stopScan()
         if let peripheral { central?.cancelPeripheralConnection(peripheral) }
         central?.delegate = nil
@@ -388,12 +359,12 @@ import Foundation
 
     func abort() async {
         defer { cancel() }
-        guard ready, !complete, let peripheral, peripheral.state == .connected, let stream else { return }
-        ready = false
-        awaitingAbortResponse = true
+        guard recording.ready, !recording.complete, let peripheral, peripheral.state == .connected, let stream else { return }
+        recording.ready = false
+        recording.awaitingAbortResponse = true
         peripheral.writeValue(BLEAudioWire.packet(.abort, 0), for: stream, type: .withResponse)
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(750))
-        while awaitingAbortResponse, peripheral.state == .connected, ContinuousClock.now < deadline {
+        while recording.awaitingAbortResponse, peripheral.state == .connected, ContinuousClock.now < deadline {
             do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
         }
     }
@@ -402,29 +373,31 @@ import Foundation
         if let failure { throw failure }
         let now = ContinuousClock.now
         let timeout = CaptureLimits.bluetoothProgressSeconds
-        if queuedFrames > 0 && progress.lastAdvance.duration(to: now) > .seconds(timeout) {
+        if queuedFrames > 0 && recording.progress.lastAdvance.duration(to: now) > .seconds(timeout) {
             throw ProtocolFailure(504, "Mac 超过 \(timeout) 秒没有确认蓝牙音频")
         }
         // Even if every frame is confirmed, the terminal result may have been missed.
         // Give the normal notification time to arrive before polling for it.
-        let waitingForResult = finishSentAt.map { $0.duration(to: now) >= .milliseconds(750) } ?? false
-        if sentFrames > acknowledgedFrames || waitingForResult, ready, !complete,
+        let waitingForResult = recording.finishSentAt.map { $0.duration(to: now) >= .milliseconds(750) } ?? false
+        if recording.sentFrames > acknowledgedFrames || waitingForResult, recording.ready, !recording.complete,
            let peripheral, let status, status.properties.contains(.read),
            peripheral.state == .connected {
             // One read can recover a lost receipt. Repeating it while the same
             // audio is blocked adds GATT work without putting any new PCM on the link.
-            let blocked = !waitingForResult && !pending.isEmpty && !peripheral.canSendWriteWithoutResponse
-            guard !blocked || lastBlockedProgressReadFrame != sentFrames else { return }
-            guard progress.shouldRead(at: now) else { return }
-            lastBlockedProgressReadFrame = blocked ? sentFrames : nil
-            progressReads += 1
+            let blocked = !waitingForResult && !recording.pending.isEmpty && !peripheral.canSendWriteWithoutResponse
+            guard !blocked || recording.lastBlockedProgressReadFrame != recording.sentFrames else { return }
+            guard recording.progress.shouldRead(at: now) else { return }
+            recording.lastBlockedProgressReadFrame = blocked ? recording.sentFrames : nil
+            recording.progressReads += 1
             peripheral.readValue(for: status)
         }
     }
 
     private func wait(until deadline: ContinuousClock.Instant, description: String, condition: () -> Bool) async throws {
         let clock = ContinuousClock()
+        let owner = link.generation
         while true {
+            guard link.generation == owner else { throw CancellationError() }
             try Task.checkCancellation()
             try check()
             let now = clock.now
@@ -435,28 +408,28 @@ import Foundation
     }
 
     private func pump() {
-        guard ready, failure == nil, let peripheral, let stream else { return }
-        if pendingStop, peripheral.canSendWriteWithoutResponse {
-            peripheral.writeValue(BLEAudioWire.packet(.stopped, sentFrames), for: stream, type: .withoutResponse)
-            pendingStop = false
+        guard recording.ready, failure == nil, let peripheral, let stream else { return }
+        if recording.pendingStop, peripheral.canSendWriteWithoutResponse {
+            peripheral.writeValue(BLEAudioWire.packet(.stopped, recording.sentFrames), for: stream, type: .withoutResponse)
+            recording.pendingStop = false
         }
         let maxPayload = peripheral.maximumWriteValueLength(for: .withoutResponse) - BLEAudioWire.headerSize
         let maxPCMBytes = BLEADPCM.frameCapacity(bytes: maxPayload) * 2
         guard maxPCMBytes > 0 else { failure = ProtocolFailure(503, "蓝牙写入长度太小"); return }
-        while peripheral.canSendWriteWithoutResponse, !pending.isEmpty,
-              pending.count >= maxPCMBytes || stoppedAt != nil {
-            let count = min(maxPCMBytes, pending.count)
+        while peripheral.canSendWriteWithoutResponse, !recording.pending.isEmpty,
+              recording.pending.count >= maxPCMBytes || recording.stoppedAt != nil {
+            let count = min(maxPCMBytes, recording.pending.count)
             do {
-                let payload = try encoder.encode(pending.prefix(count))
-                let packet = BLEAudioWire.packet(.adpcm, sentFrames, payload: payload)
-                if sentFrames == 0 { markConnection("firstAudioSentMs") }
+                let payload = try recording.encoder.encode(recording.pending.prefix(count))
+                let packet = BLEAudioWire.packet(.adpcm, recording.sentFrames, payload: payload)
+                if recording.sentFrames == 0 { markConnection("firstAudioSentMs") }
                 peripheral.writeValue(packet, for: stream, type: .withoutResponse)
-                encodedBytes += payload.count
-                pending.removeFirst(count)
-                if pending.isEmpty { pending = Data() }
-                sentFrames += count / 2
+                recording.encodedBytes += payload.count
+                recording.pending.removeFirst(count)
+                if recording.pending.isEmpty { recording.pending = Data() }
+                recording.sentFrames += count / 2
                 #if DEBUG
-                writeBlockedSince = nil
+                recording.writeBlockedSince = nil
                 markConnection("lastAudioSentMs")
                 #endif
             } catch {
@@ -465,11 +438,11 @@ import Foundation
             }
         }
         #if DEBUG
-        let hasSendableAudio = pending.count >= maxPCMBytes || (!pending.isEmpty && stoppedAt != nil)
+        let hasSendableAudio = recording.pending.count >= maxPCMBytes || (!recording.pending.isEmpty && recording.stoppedAt != nil)
         if hasSendableAudio && !peripheral.canSendWriteWithoutResponse {
-            if writeBlockedSince == nil { writeBlockedSince = .now }
+            if recording.writeBlockedSince == nil { recording.writeBlockedSince = .now }
         } else {
-            writeBlockedSince = nil
+            recording.writeBlockedSince = nil
         }
         #endif
     }
@@ -510,7 +483,7 @@ import Foundation
         markConnection("cacheFallbackMs")
         Self.retryCachedReceiverAfter = .now.advanced(by: .seconds(60))
         // A new manager isolates the scan from callbacks for the cancelled cached attempt.
-        cancel()
+        detachRadio()
         UserDefaults.standard.removeObject(forKey: cacheKey)
         connectionRoute = "scan_after_cache"
         connectionStage = "scan"
@@ -551,7 +524,7 @@ import Foundation
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: (any Error)?) {
-        guard central === self.central, peripheral === self.peripheral, !complete else { return }
+        guard central === self.central, peripheral === self.peripheral, !recording.complete else { return }
         rejectConnection(error ?? ProtocolFailure(503, "Mac 蓝牙连接已断开"))
     }
 
@@ -580,13 +553,15 @@ import Foundation
         receipt = service.characteristics?.first { $0.uuid == CBUUID(string: ReturnChannel.receipt) }
         self.stream = stream
         self.status = status
+        subscriptionOwner = link.generation
         connectionStage = "subscribe"
         markConnection("characteristicsDiscoveredMs")
         peripheral.setNotifyValue(true, for: status)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: (any Error)?) {
-        guard peripheral === self.peripheral, characteristic.uuid == status?.uuid, connectionStage == "subscribe" else { return }
+        guard peripheral === self.peripheral, characteristic === status, connectionStage == "subscribe",
+              let subscriptionOwner, subscriptionOwner == link.generation else { return }
         if let error { rejectConnection(error); return }
         guard characteristic.isNotifying, stream != nil else {
             rejectConnection(ProtocolFailure(503, "Mac 未接受蓝牙状态订阅"))
@@ -594,6 +569,7 @@ import Foundation
         }
         standbyHealth.didSubscribe(at: .now)
         connectionStage = "subscribed"
+        link.subscribe(subscriptionOwner)
         markConnection("subscribedMs")
     }
 
@@ -603,16 +579,16 @@ import Foundation
             if keyInFlight { keyWrite = error == nil }
             return
         }
-        guard characteristic.uuid == stream?.uuid else { return }
-        if awaitingAbortResponse {
-            awaitingAbortResponse = false
+        guard characteristic === stream else { return }
+        if recording.awaitingAbortResponse {
+            recording.awaitingAbortResponse = false
             return
         }
         guard connectionStage == "begin" else { return }
         if let error { failure = error; return }
         connectionStage = "ready"
         markConnection("beginAcknowledgedMs")
-        ready = true
+        recording.ready = true
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: cacheKey)
     }
 
@@ -628,11 +604,11 @@ import Foundation
             if keyInFlight { keyResponse = error == nil ? characteristic.value ?? Data() : Data() }
             return
         }
-        guard ready, peripheral === self.peripheral, characteristic.uuid == status?.uuid else { return }
+        guard recording.acceptsStatus, peripheral === self.peripheral, characteristic === status else { return }
         let packet = characteristic.value.flatMap { try? BLEAudioWire.read($0) }
-        if startupReadiness != nil, error != nil || packet?.kind != .failed {
+        if recording.startupReadiness != nil, error != nil || packet?.kind != .failed {
             let valid = error == nil && packet?.kind == .progress && packet?.value == 0
-            if let duration = startupReadiness?.receive(at: .now, valid: valid) {
+            if let duration = recording.startupReadiness?.receive(at: .now, valid: valid) {
                 #if DEBUG
                 connectionTimings["linkProbeRTTMs"] = String(BLEAudioWire.milliseconds(duration))
                 #endif
@@ -643,18 +619,18 @@ import Foundation
         guard error == nil, let packet else { return }
         switch packet.kind {
         case .progress, .complete:
-            if packet.kind == .complete, finishSentAt == nil { return }
-            let previous = progress.acknowledgedFrames
-            let firstProgress = progress.acknowledgedFrames == 0 && packet.value > 0
-            do { try progress.receive(packet.value, sent: sentFrames, at: .now) }
+            if packet.kind == .complete, recording.finishSentAt == nil { return }
+            let previous = recording.progress.acknowledgedFrames
+            let firstProgress = recording.progress.acknowledgedFrames == 0 && packet.value > 0
+            do { try recording.progress.receive(packet.value, sent: recording.sentFrames, at: .now) }
             catch { failure = error; return }
-            if acknowledgedFrames > previous { lastBlockedProgressReadFrame = nil }
+            if acknowledgedFrames > previous { recording.lastBlockedProgressReadFrame = nil }
             if firstProgress { markConnection("firstAudioConfirmedMs") }
             if packet.kind == .complete {
-                stopToAckMS = millisecondsSinceStop
-                complete = packet.value == capturedFrames
-                if complete { receiverSessionID = BLEAudioWire.sessionID(from: packet.payload) }
-                if !complete { failure = ProtocolFailure(409, "Mac 未收齐蓝牙音频") }
+                recording.stopToAckMS = millisecondsSinceStop
+                recording.complete = packet.value == recording.capturedFrames
+                if recording.complete { recording.receiverSessionID = BLEAudioWire.sessionID(from: packet.payload) }
+                if !recording.complete { failure = ProtocolFailure(409, "Mac 未收齐蓝牙音频") }
             }
         case .failed:
             let message = packet.payload == Data([BLEAudioWire.microphoneRecoveryRequired])
@@ -668,7 +644,7 @@ import Foundation
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
         guard peripheral === self.peripheral else { return }
         #if DEBUG
-        writeReadyCallbacks += 1
+        recording.writeReadyCallbacks += 1
         markConnection("lastWriteReadyCallbackMs")
         #endif
         pump()

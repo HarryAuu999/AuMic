@@ -44,7 +44,12 @@ import AuMicCore
             if useBLE {
                 let sender = await bluetoothStandby?.task.value
                 guard keyID == id, !Task.isCancelled else { return }
-                page = try? await (bluetooth ?? sender)?.profile(key: key, token: token, until: .now.advanced(by: .seconds(2)))
+                do {
+                    page = try await (bluetooth ?? sender)?.profile(key: key, token: token, until: .now.advanced(by: .seconds(2)))
+                } catch {
+                    page = nil
+                    await refreshBluetoothStandby()
+                }
             } else {
                 page = try? await makeTransport().profile(key: key, token: token)
             }
@@ -142,7 +147,10 @@ import AuMicCore
                 } else {
                     ok = try await makeTransport().pressReturn(key: key, action: action)
                 }
-            } catch { ok = false }
+            } catch {
+                ok = false
+                if useBLE { await refreshBluetoothStandby() }
+            }
             guard keyID == id else { return }
             if action != .enter {
                 if ok { macMode = action.rawValue; activeChoice = nil; firstPage = nil }

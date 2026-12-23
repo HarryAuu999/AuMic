@@ -22,6 +22,7 @@
         { "path": "BLEADPCM.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
         { "path": "ReturnChannel.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
         { "path": "BLEAudioWire.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
+        { "path": "BLELinkLifetime.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
         { "path": "Protocol.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
         { "path": "RecordingLifecycle.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
         { "path": "HTTPTransport.swift", "target-membership": [ "AuMic Watch App/compile-sources" ] },
