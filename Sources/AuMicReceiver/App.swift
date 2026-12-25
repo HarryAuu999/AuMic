@@ -32,6 +32,9 @@ enum ReceiverData {
     private let dataDirectory: URL
     private var server: ReceiverCoordinator?
     private let startupRecovery: InputMode
+    @Published private(set) var checkingApp = false
+    private let appCheck = DictationAppCheck()
+    private var terminationObservation: AnyCancellable?
     private var sleepObservation: AnyCancellable?
     nonisolated static func recoveryJournal(in directory: URL) -> URL {
         directory.appendingPathComponent("input-recovery.json")
@@ -77,7 +80,20 @@ enum ReceiverData {
                                     outputUID: selected.output, managed: true,
                                     saveDiagnostics: UserDefaults.standard.bool(forKey: ReceiverData.saveDiagnosticsKey),
                                     settings: .saved(in: .standard),
-                                    inputUID: selected.input) { [weak self] update in
+                                    inputUID: selected.input,
+                                    watchAppReady: { [weak self] choice in
+                if DictationAppCheck.isRunning(choice.target.bundle) { return true }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, snapshot.prepared, !snapshot.dictationSettingsLocked else { return }
+                    checkApp(choice.target, intent: .change) { [weak self] in
+                        guard let self else { return }
+                        UserDefaults.standard.set(choice.target.rawValue, forKey: ReceiverDictationSettings.targetKey)
+                        UserDefaults.standard.set(true, forKey: ReceiverDictationSettings.automaticKey)
+                        configureDictation(choice)
+                    }
+                }
+                return false
+            }) { [weak self] update in
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     var next = update
@@ -87,6 +103,14 @@ enum ReceiverData {
             }
             if let server {
                 server.start()
+                terminationObservation = NSWorkspace.shared.notificationCenter
+                    .publisher(for: NSWorkspace.didTerminateApplicationNotification)
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] event in
+                        guard let self, let app = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                              snapshot.prepared, snapshot.automatic, app.bundleIdentifier == snapshot.target.bundle else { return }
+                        checkApp(snapshot.target, intent: .reopen) {}
+                    }
                 sleepObservation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
                     .sink { [weak server] _ in server?.interruptForSleep() }
             }
@@ -107,7 +131,33 @@ enum ReceiverData {
         }
     }
     func configureDictation(_ settings: ReceiverDictationSettings) { server?.configureDictation(settings) }
-    func prepareManualInput() { server?.prepareManualInput() }
+    func checkApp(_ target: DictationTarget?, intent: DictationAppCheck.Intent,
+                  then apply: @escaping @MainActor () -> Void) {
+        guard !checkingApp else { return }
+        guard let target, !appCheck.running(target.bundle) else { apply(); return }
+        let previous = snapshot
+        checkingApp = true
+        Task { @MainActor in
+            defer { checkingApp = false }
+            do {
+                guard try await appCheck.allow(target, for: intent),
+                      snapshot.prepared == previous.prepared, snapshot.target == previous.target,
+                      snapshot.automatic == previous.automatic, !restoringInput, !switchingMicrophone,
+                      !snapshot.dictationSettingsLocked else { return }
+                apply()
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "未能启动 \(target.name)"
+                alert.informativeText = "请在 Mac 上打开应用，或在「管理听写应用」中重新选择应用。"
+                alert.runModal()
+            }
+        }
+    }
+    func prepareManualInput() {
+        checkApp(snapshot.automatic ? snapshot.target : nil, intent: .enable) { [weak self] in
+            self?.server?.prepareManualInput()
+        }
+    }
     func setSaveDiagnostics(_ enabled: Bool) { server?.setSaveDiagnostics(enabled) }
     static func acceptInputRisk() -> Bool {
         let alert = NSAlert()
@@ -234,7 +284,7 @@ struct AuMicReceiverApp: App {
         ReceiverDictationSettings(automatic: linkDictation && target != nil, shortcut: option, bringForward: bringForward, target: target ?? .codex)
     }
     private var automatic: Bool { model.snapshot.automatic }
-    private var settingsLocked: Bool { model.snapshot.dictationSettingsLocked || model.restoringInput || model.switchingMicrophone }
+    private var settingsLocked: Bool { model.checkingApp || model.snapshot.dictationSettingsLocked || model.restoringInput || model.switchingMicrophone }
     private var microphonePicker: some View {
         HStack {
             Text("虚拟麦克风")
@@ -256,18 +306,26 @@ struct AuMicReceiverApp: App {
     }
     private var selected: String? { linkDictation ? target?.rawValue : nil }
     private func choose(_ value: String?) {
-        if let value { selectedID = value }
-        linkDictation = value != nil
-        model.configureDictation(dictationSettings)
+        let candidate = value.flatMap { DictationTarget.resolve($0, profiles: profiles) }
+        guard value == nil || candidate != nil else { return }
+        model.checkApp(model.snapshot.prepared ? candidate : nil, intent: .change) {
+            if let value { selectedID = value }
+            linkDictation = value != nil
+            model.configureDictation(dictationSettings)
+        }
     }
-    private func save(_ p: DictationProfile, _ adding: Bool) {
+    private func save(_ p: DictationProfile, _ adding: Bool, _ saved: @escaping () -> Void) {
         var values = profiles
         if let i = values.firstIndex(where: { $0.identity == p.identity }) { values[i] = p }
         else { values.append(p) }
         guard let encoded = try? JSONEncoder().encode(values) else { return }
-        profileData = encoded
-        if adding { choose(p.identity) }
-        else { model.configureDictation(dictationSettings) }
+        let activating = adding || selected == p.identity
+        model.checkApp(model.snapshot.prepared && activating ? .custom(p) : nil, intent: .change) {
+            profileData = encoded
+            if adding { selectedID = p.identity; linkDictation = true }
+            model.configureDictation(dictationSettings)
+            saved()
+        }
     }
     private var targetPicker: some View {
         HStack {
@@ -291,7 +349,7 @@ struct AuMicReceiverApp: App {
                 if enabled { model.prepareManualInput() } else { model.exitMode() }
             }))
             .labelsHidden().toggleStyle(.switch)
-            .disabled(model.switchingMicrophone || model.restoringInput || !model.snapshot.canToggleWatch)
+            .disabled(model.checkingApp || model.switchingMicrophone || model.restoringInput || !model.snapshot.canToggleWatch)
     }
     private var usingWatch: Bool { model.snapshot.prepared && model.snapshot.inputUID == model.snapshot.microphone.input }
     private var deviceTitle: String {

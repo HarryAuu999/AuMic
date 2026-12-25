@@ -164,6 +164,7 @@ final class ReceiverCoordinator: @unchecked Sendable {
     private var returnChannel: ReturnChannel?
     private let returnKeyFile: URL
     private let httpPeer = UUID()
+    private let watchAppReady: @Sendable (ReceiverDictationSettings) -> Bool
     private let postReturn: @Sendable () -> Bool
     private var dictationTask: Task<Void, Never>?
     private var startPermit: DictationStartPermit?
@@ -200,11 +201,13 @@ final class ReceiverCoordinator: @unchecked Sendable {
          inputUID: String = InputDevices.inputUID, endpoint: DictationEndpoint? = nil,
          inputMode: InputMode? = nil, outputs: LiveOutputs? = nil,
          modeFactory: ((String) -> InputMode)? = nil,
+         watchAppReady: @escaping @Sendable (ReceiverDictationSettings) -> Bool = { _ in true },
          postReturn: @escaping @Sendable () -> Bool = DictationShortcut.pressReturn,
          playbackBufferArguments: [String] = CommandLine.arguments,
          queue: DispatchQueue = DispatchQueue(label: "AuMic.receiver"),
          update: @escaping @Sendable (ReceiverSnapshot) -> Void) throws {
         self.queue = queue
+        self.watchAppReady = watchAppReady
         self.postReturn = postReturn
         shortBufferOnBothTransports = playbackBufferArguments.contains("--d-short-buffer")
         shortBufferOnBluetooth = !playbackBufferArguments.contains("--ble-standard-buffer")
@@ -881,7 +884,10 @@ final class ReceiverCoordinator: @unchecked Sendable {
         guard manualPrepared, let page = watchPages.first, let payload = try? returnChannel?.seal(page, binding: mode) else { return mode }
         return mode + payload
     }
+    // Never hold the BLE/HTTP reply open for a modal Mac prompt. A missing
+    // application leaves the old choice intact until the user acts on the Mac.
     private func applyWatchChoice(_ choice: ReceiverDictationSettings) -> Bool {
+        guard !choice.automatic || watchAppReady(choice) else { return false }
         pendingSettings = choice
         advanceSession()
         guard settings == choice else { return false }

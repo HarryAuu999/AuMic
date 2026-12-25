@@ -63,7 +63,8 @@ private final class RecordingFixture {
     let playback = ControlledPlayback()
     let server: ReceiverCoordinator
 
-    init(requireInputBeforeOutput: Bool = false, switchInputPerRecording: Bool = true, saveDiagnostics: Bool = false,
+    init(watchAppReady: @escaping @Sendable (ReceiverDictationSettings) -> Bool = { _ in true },
+         requireInputBeforeOutput: Bool = false, switchInputPerRecording: Bool = true, saveDiagnostics: Bool = false,
          automatic: Bool = true, hold: Bool = false, observeUI: Bool = true, key: Data? = nil, playbackBufferArguments: [String] = []) throws {
         let state = state
         let target = InputDevices.inputUID
@@ -118,7 +119,7 @@ private final class RecordingFixture {
                                 directory: directory.appendingPathComponent("recordings"), managed: true,
                                 saveDiagnostics: saveDiagnostics, switchInputPerRecording: switchInputPerRecording,
                                 settings: ReceiverDictationSettings(automatic: automatic, target: hold ? .custom(DictationProfile.presets()[1]) : .codex), endpoint: endpoint,
-                                inputMode: mode, outputs: outputs, postReturn: {
+                                inputMode: mode, outputs: outputs, watchAppReady: watchAppReady, postReturn: {
                                     state.device.withLock { $0.signals.append("return") }
                                     return true
                                 }, playbackBufferArguments: playbackBufferArguments,
@@ -1116,4 +1117,28 @@ func shutdownOwnsReleaseWithoutPlaybackCallbacks(late: Bool, hold: Bool) async t
     f.playback.playTail()
     try await f.waitFor { f.link == .ended && !f.pending }
     #expect(f.signals.filter { $0 == "stop" }.count == 2)
+}
+
+@Test func missingWatchChoiceKeepsCurrentAppUntilMacConsent() throws {
+    let key = Data(repeating: 3, count: 32)
+    let watch = try #require(ReturnChannel(key))
+    let prompts = Mutex(0)
+    let f = try RecordingFixture(watchAppReady: { _ in
+        prompts.withLock { $0 += 1 }
+        return false
+    }, switchInputPerRecording: false, key: key)
+    f.server.prepareManualInput()
+    try f.queue.sync {
+        let status = f.server.watchStatus
+        let page = try watch.openPage(Data(status.dropFirst()), binding: Data(status.prefix(1)))
+        let token = try #require(page.items.last?.id)
+        let peer = UUID()
+        let challenge = try #require(f.server.returnChallenge(peer))
+        let packet = try #require(watch.profileCommand(token, challenge: challenge))
+        #expect(f.server.receiveReturn(packet, peer: peer) == nil)
+        #expect(f.server.receiveReturn(packet, peer: peer) == nil)
+        #expect(prompts.withLock { $0 } == 1)
+        #expect(f.state.snapshot.withLock { $0.target == .codex && $0.prepared })
+        #expect(f.signals == [InputDevices.inputUID])
+    }
 }

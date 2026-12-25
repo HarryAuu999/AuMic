@@ -131,7 +131,7 @@ struct DictationProfileEditor: View {
     let profiles: [DictationProfile]
     let active: String?
     let choose: (String?) -> Void
-    let save: (DictationProfile, Bool) -> Void
+    let save: (DictationProfile, Bool, @escaping () -> Void) -> Void
     var locked = false
     let done: () -> Void
     // Keep the binding alive while SwiftUI tears down controls on Save, Cancel or Back.
@@ -193,8 +193,7 @@ struct DictationProfileEditor: View {
         guard p.key.valid else { error = "请先录入快捷键。"; return }
         guard p.valid else { error = "Fn 仅支持全局，请改用组合键或切换到全局。"; return }
         guard !profiles.contains(where: { $0.identity != p.identity && $0.name == p.name }) else { error = "请换一个未使用的配置名称。"; return }
-        save(p, adding)
-        editing = false; capturing = false
+        save(p, adding) { editing = false; capturing = false }
     }
     private enum Field { case app, name }
     @FocusState private var focused: Field?
