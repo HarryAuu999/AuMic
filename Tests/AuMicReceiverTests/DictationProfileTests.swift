@@ -107,3 +107,27 @@ private let localApp = DictationProfile(bundle: "fixture.local", name: "Local", 
     #expect(try channel.openPage(reply, binding: command) == pages[0])
     #expect(channel.acceptProfile(command, peer: peer, options: [choices[0].id]) { _ in pages[0] } == nil)
 }
+
+@Test @MainActor func foregroundPolicyHonorsScopeAndConsent() {
+    #expect(!ReceiverDictationSettings(target: .custom(globalApp)).shouldActivate)
+    #expect(ReceiverDictationSettings(target: .custom(localApp)).shouldActivate)
+    #expect(!ReceiverDictationSettings(bringForward: false, target: .codex).shouldActivate)
+    #expect(ReceiverDictationSettings(bringForward: true, target: .codex).shouldActivate)
+}
+
+// Explicitly opt in only on an idle development Mac. No shortcut or editor access.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["AUMIC_FOCUS_PROBE"] == "1"))
+@MainActor func foregroundProbeWithoutKeys() async throws {
+    let workspace = NSWorkspace.shared
+    let target = try #require(NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first)
+    let source = try #require(NSRunningApplication.runningApplications(withBundleIdentifier: "com.harry.aumic.mac").first)
+    let url = try #require(source.bundleURL)
+    _ = try await workspace.openApplication(at: url, configuration: .init())
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while workspace.frontmostApplication?.processIdentifier != source.processIdentifier, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try #require(workspace.frontmostApplication?.processIdentifier == source.processIdentifier)
+    try await DictationShortcut.activateExistingTarget(.codex)
+    #expect(workspace.frontmostApplication?.processIdentifier == target.processIdentifier)
+}

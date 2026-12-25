@@ -44,12 +44,29 @@ enum DictationShortcut {
         guard apps.count == 1, let target = apps.first, !target.isTerminated else {
             throw ProtocolFailure(409, "请先打开\(app.name)")
         }
-        if !target.isActive, !target.activate(options: []) {
-            throw ProtocolFailure(409, "系统未接受切回\(app.name)的请求")
+        guard !app.global else { return }
+        let workspace = NSWorkspace.shared
+        if workspace.frontmostApplication?.processIdentifier == target.processIdentifier { return }
+        // Background activation may be refused. Ask Launch Services to foreground
+        // the existing bundle, then verify the same process before allowing any key.
+        if !target.activate(options: []) {
+            guard !target.isTerminated, let url = target.bundleURL else {
+                throw ProtocolFailure(409, "请先打开\(app.name)")
+            }
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            config.createsNewApplicationInstance = false
+            config.allowsRunningApplicationSubstitution = false
+            try Task.checkCancellation()
+            let opened = try await workspace.openApplication(at: url, configuration: config)
+            guard opened.processIdentifier == target.processIdentifier else {
+                throw ProtocolFailure(409, "\(app.name) 已重新启动，请检查窗口后重试")
+            }
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(1))
         repeat {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier { return }
+            try Task.checkCancellation()
+            if !target.isTerminated, workspace.frontmostApplication?.processIdentifier == target.processIdentifier { return }
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < deadline
         throw ProtocolFailure(409, "\(app.name) 未到前台，请检查窗口后重试")

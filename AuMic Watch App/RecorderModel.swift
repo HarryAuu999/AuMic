@@ -462,6 +462,9 @@ import AuMicCore
             }
             return
         }
+        // Acknowledge acceptance before touching the audio session. Speech readiness
+        // still depends on captured audio and transport confirmation.
+        WKInterfaceDevice.current().play(.start)
         state = lifecycle.phase
         resetReturn()
         resetCaptureMetrics()
@@ -552,7 +555,6 @@ import AuMicCore
                         if useBluetooth { message = "可以讲话 · 蓝牙直连 Mac" }
                         else { message = onlyLocal ? "可以讲话 · 满10秒自动结束" : "可以讲话 · 正在传送到Mac" }
                         trace("ready_for_speech", run: run)
-                        WKInterfaceDevice.current().play(.start)
                         log.info("Ready for speech: capturedFrames=\(Int(self.seconds * 16000))")
                     }
                     if db > peakDB { peakDB = db }
@@ -690,7 +692,6 @@ import AuMicCore
         readyToSpeak = true
         message = "可以讲话 · 声音已开始采集"
         trace("ready_for_speech", run: run)
-        WKInterfaceDevice.current().play(.start)
     }
     private func beginFinishing(run: UUID) {
         guard lifecycle.isCurrent(run) else { return }
