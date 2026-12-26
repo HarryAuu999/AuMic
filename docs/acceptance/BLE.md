@@ -724,3 +724,7 @@ Mac 主窗口与菜单栏共用开启检查。用户选择「启动并开启手�
 ### 2026-12-26 · Watch 均衡版 A（仅界面，未装表）
 
 按 design/watch-review.html 的 geometry A 核对。使用临时配置、替身应用名及现有录音布局预览，42 / 46 mm 模拟器各截取两种听写目标、手动、长名称及录音页。截图横截面测得开始直径 72 / 76 pt、停止 64 / 68 pt，均居中。按钮标签与圆形触摸区域共用尺寸，绿色发送保留在一屏内。待录音页显示 Codex听写、Chatterfly听写，手动供音无发送。五种屏幕几何检查通过。截图及检查在 .local/review/controls-a/。未改配置、连接、映射或手势事件，未验真表触摸、捏按或真实收音。
+
+### 2026-12-27 · 均衡版 A 第 62 版原位安装
+
+基于 3f9b275，仅同步工程版本号。安装前第 61 版已完成录音并回到待开始，原签名回退包在 .local/review/watch-incident/AuMic Watch App.app。增量构建和严格签名验证通过，主程序与嵌入扩展均为 62。主程序许可至 2027-01-01 23:47:51，扩展至 2026-12-28 16:07:32（北京时间）。真表安装后回读 AuMic 1.0（62），原控制记录保留。watchOS 拒绝从表盘切出（Navigation away from clock is not allowed），未验证真表启动、触摸或录音。安装及回读证据在 .local/review/controls-a/ 的 before.json、install.json 和 after.json。

@@ -1,6 +1,8 @@
-# AuMic 当前状态 · 2026-12-26
+# AuMic 当前状态 · 2026-12-27
 
-**日用版**　Mac 0.4.58（62）、GoldMic 1.3、Watch 1.0（61）均已核验。12 月 14 日 15:57 首次真表蓝牙 → GoldMic → Codex 听写成功，用户确认文字完整。快捷键到确认读麦 193 ms，尾音播完、读麦停止。该时长不代表传音延迟。验收结束时选中 GoldMic，关闭录音保存。见 [GoldMic 记录](../NativeMic/README.md) 和 [D1.2 验证](../NativeMic/D12.md)。
+**日用版**　Mac 0.4.58（62）、GoldMic 1.3、Watch 1.0（62）均已核验。12 月 14 日 15:57 首次真表蓝牙 → GoldMic → Codex 听写成功，用户确认文字完整。快捷键到确认读麦 193 ms，尾音播完、读麦停止。该时长不代表传音延迟。验收结束时选中 GoldMic，关闭录音保存。见 [GoldMic 记录](../NativeMic/README.md) 和 [D1.2 验证](../NativeMic/D12.md)。
+
+**Watch 62 均衡版 A 已装**　真表版本回读成功。watchOS 当时不允许离开表盘，尚未核验新版真表启动和触摸。许可日期与下方续签记录相同。
 
 **Watch 61 已原位续签**　12 月 25 日 16:31 主程序开发许可到期，系统拒绝启动。相同程序换新签名后已启动并写入新事件。北京时间表盘扩展 12 月 28 日 16:07 到期，主程序 2027 年 1 月 1 日 23:47 到期。下次部署前对实际安装包执行 `python3 scripts/check-watch-expiry.py "<Watch .app 路径>"`，分别核对两项。见 [真表对照](acceptance/BLE.md#watch61-signing)。
 
