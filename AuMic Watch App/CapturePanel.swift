@@ -1,5 +1,33 @@
 import SwiftUI
 
+/// Balanced A. Positions are screen coordinates, converted from text baselines to centers.
+struct WatchControlLayout {
+    private let compact: Bool
+    private let scale: CGFloat
+    private let inset: CGFloat
+
+    init(size: CGSize) {
+        compact = size.width < 200
+        let reference: CGFloat = compact ? 223 : 248
+        scale = min(1, size.height / reference)
+        inset = max(0, (size.height - reference) / 2)
+    }
+
+    private func y(_ small: CGFloat, _ large: CGFloat) -> CGFloat {
+        inset + (compact ? small : large) * scale
+    }
+
+    var start: CGFloat { (compact ? 72 : 76) * scale }
+    var stop: CGFloat { (compact ? 64 : 68) * scale }
+    var titleY: CGFloat { y(54, 60) }
+    var startY: CGFloat { y(109, 122) }
+    var hintY: CGFloat { y(159, 175) }
+    var sendY: CGFloat { y(194, 212) }
+    var waveY: CGFloat { y(78, 89) }
+    var timerY: CGFloat { y(113, 123) }
+    var stopY: CGFloat { y(173, 191) }
+}
+
 /// Place the controls relative to the physical dial, independent of the toolbar.
 struct CapturePanel: View {
     let phase: RecordingLifecycle.Phase
@@ -33,20 +61,20 @@ struct CapturePanel: View {
                 ConnectingView()
             } else {
                 GeometryReader { geo in
-                    let center = geo.size.height / 2
+                    let layout = WatchControlLayout(size: geo.size)
                     let x = geo.size.width / 2
                     LiveMeter(history: waveform)
                         .frame(width: 88, height: 30)
-                        .position(x: x, y: center - 30)
+                        .position(x: x, y: layout.waveY)
                     Group {
                         if ready {
                             Text(String(format: "%02d:%02d", Int(seconds)/60, Int(seconds)%60))
                                 .font(.system(size: geo.size.width < 200 ? 28 : 30)).monospacedDigit()
                         } else { Text("准备收音…").font(.callout) }
-                    }.position(x: x, y: center + 7)
-                    StopControl(phase: phase, pinchToStop: pinchToStop && ready, onStop: onStop, onPressChanged: onStopPressChanged)
+                    }.position(x: x, y: layout.timerY)
+                    StopControl(diameter: layout.stop, phase: phase, pinchToStop: pinchToStop && ready, onStop: onStop, onPressChanged: onStopPressChanged)
                         .equatable().fixedSize()
-                        .position(x: x, y: max(center + 48, geo.size.height - 57))
+                        .position(x: x, y: layout.stopY)
                 }
             }
         }.ignoresSafeArea()
@@ -77,20 +105,22 @@ private struct LiveMeter: View {
     }
 }
 
-/// This view intentionally depends only on phase. Its callbacks capture the same
+/// Its callbacks capture the same
 /// RecorderModel for its entire lifetime, so telemetry updates need not rebuild it.
 private struct StopControl: View, Equatable {
+    let diameter: CGFloat
     let phase: RecordingLifecycle.Phase
     let pinchToStop: Bool
     let onStop: () -> Void
     let onPressChanged: (Bool) -> Void
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.phase == rhs.phase && lhs.pinchToStop == rhs.pinchToStop }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.diameter == rhs.diameter && lhs.phase == rhs.phase && lhs.pinchToStop == rhs.pinchToStop }
 
     var body: some View {
         Button(action: onStop) {
-            RoundedRectangle(cornerRadius: 3).fill(Color(red: 1, green: 0.615, blue: 0.58))
-                .frame(width: 14, height: 14).frame(width: 50, height: 50).contentShape(Circle())
+            RoundedRectangle(cornerRadius: diameter * 0.052).fill(Color(red: 1, green: 0.615, blue: 0.58))
+                .frame(width: diameter * 0.28, height: diameter * 0.28)
+                .frame(width: diameter, height: diameter).contentShape(Circle())
         }.accessibilityLabel("停止录音")
         .buttonStyle(StopButtonStyle(enabled: phase == .recording, onPressChanged: onPressChanged))
         .handGestureShortcut(.primaryAction, isEnabled: pinchToStop && phase == .recording)

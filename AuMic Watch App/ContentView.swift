@@ -118,31 +118,42 @@ struct ContentView: View {
             }
         }
     }
+    private var readyTitle: String {
+        if manual { return "替代 Mac 麦克风" }
+        let name = recorder.targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch name {
+        case "Codex", "Codex 聊天", "Codex聊天", "Codex 听写": return "Codex听写"
+        case "Chatterfly", "Chatterfly 听写": return "Chatterfly听写"
+        default: return name.hasSuffix("听写") ? name : name + "听写"
+        }
+    }
+
     private var ready: some View {
         GeometryReader { geo in
             let small = geo.size.width < 200
             let x = geo.size.width / 2
-            let y = geo.size.height / 2
-            let scale = min(1, geo.size.height / 223)
+            let layout = WatchControlLayout(size: geo.size)
             ZStack {
-                Text(manual ? "已连接 Mac · 替代 Mac 麦克风" : "已连接 Mac · 控制 " + recorder.targetName)
+                Text(readyTitle)
                     .font(.system(size: small ? 12 : 13, weight: .regular))
                     .foregroundStyle(Color(red: 0.65, green: 0.68, blue: 0.72))
                     .lineLimit(1).minimumScaleFactor(0.78)
-                    .frame(width: geo.size.width - 20)
-                    .position(x: x, y: y - 53 * scale)
+                    .truncationMode(.middle)
+                    .frame(width: geo.size.width - (small ? 102 : 110))
+                    .position(x: x, y: layout.titleY)
                 Button { recorder.start(useBluetooth: useBLEForCapture) } label: {
-                    Image(systemName: "mic").font(.system(size: 24, weight: .regular))
-                        .frame(width: 60, height: 60)
+                    Image(systemName: "mic").resizable().scaledToFit()
+                        .frame(height: layout.start * 0.46)
+                        .frame(width: layout.start, height: layout.start)
                         .background(Color(red: 0.21, green: 0.455, blue: 0.85), in: Circle())
                         .contentShape(Circle())
                 }.buttonStyle(.plain).fixedSize().accessibilityLabel(manual ? "轻点录音" : "轻点听写")
                     .disabled(recorder.busy || recorder.sendingReturn)
                     .handGestureShortcut(.primaryAction, isEnabled: pinchEnabled && !recorder.busy)
-                    .position(x: x, y: y)
+                    .position(x: x, y: layout.startY)
                 Text(manual ? "轻点录音" : "轻点听写")
                     .font(.system(size: small ? 14 : 15, weight: .medium))
-                    .position(x: x, y: y + 44 * scale)
+                    .position(x: x, y: layout.hintY)
                 if !manual {
                     Button { recorder.pressReturn(bluetooth: useBLEForCapture) } label: {
                         HStack(spacing: 5) {
@@ -154,7 +165,7 @@ struct ContentView: View {
                             .frame(height: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).fixedSize().disabled(recorder.sendingReturn)
                         .accessibilityLabel("发送，按下 Mac 回车键").accessibilityIdentifier("remoteReturn")
-                        .position(x: x, y: y + 80 * scale)
+                        .position(x: x, y: layout.sendY)
                 }
             }
         }.ignoresSafeArea()
